@@ -3,18 +3,21 @@
 *The consolidated plan for notimux, a notification muxer for agents (and, by
 design, everyone else).*
 
-> **Status: M7 complete (2026-12-08).** M0–M7 are implemented, tested,
-> and live-smoked — the core log, MCP stream tools, all four ingest
+> **Status: v0.1.1 (2026-12-16).** v0.1.0 is tagged. v0.1.1 tightens
+> three rules that tag left open: a stream rejects deliveries until
+> sender authentication is armed; rate limits ignore a client-supplied
+> `X-Forwarded-For` unless the immediate peer is a configured trusted
+> proxy; revoking a token ends the push stream it opened and deletes
+> the webhook grants it created. M0–M7 are implemented, tested, and
+> live-smoked — the core log, MCP stream tools, all four ingest
 > adapters, all three Events delivery modes (poll, push, webhook-out)
 > against the same content-blind envelope log, the official SEP-3415
 > conformance suite graded locally (with the scores and failure
 > taxonomy in `docs/conformance/`), the RSS seam proof with its
 > mechanical modularity gate, deploy artifacts, and the operator's and
-> agent author's guides. Everything below is the implemented
-> architecture; what remains is the v0.1.0 tag, pending review. It is
-> still written against the MCP Events extension's Beta status as of
-> December 2026 (see §13, Risks). Change it deliberately, and change it
-> here first.
+> agent author's guides. It is still written against the MCP Events
+> extension's Beta status as of December 2026 (see §13, Risks). Change
+> it deliberately, and change it here first.
 
 ---
 
@@ -382,7 +385,12 @@ entirely.
 account has full stream access** — that is the multi-token answer for v1:
 a CI token and a laptop token are one principal's two keys. Cross-account
 sharing stays out of scope (§14). MCP subscribes as whichever token's
-principal authenticated.
+principal authenticated. A webhook grant records the token that created
+it; a refresh does not move that attribution. Revoking the token deletes
+those grants and ends an `events/stream` it opened. Another live token
+on the same account keeps full access, including its own grants. Grants
+written before that attribution have no creator and are not deleted;
+`list_subscriptions` and `delete_subscription` remove them by id.
 
 **Abuse & limits.**
 
@@ -390,7 +398,12 @@ principal authenticated.
   429), open by default, invite-gated when `NOTIMUX_INVITE_CODE` is set.
   The limiter is process-local — single-node enforcement only; a
   store-backed limiter lands before multi-replica SaaS (#1; the invite
-  code remains the stronger public gate).
+  code remains the stronger public gate). The client address is the TCP
+  peer. `X-Forwarded-For` is read only when that peer is in
+  `NOTIMUX_TRUSTED_PROXIES` (`--trusted-proxies`); the client is then the
+  rightmost address that is not itself trusted. With the list empty,
+  every client behind a reverse proxy shares the proxy's bucket. A bad
+  list refuses startup. The same rule keys the ingest per-IP limit.
 - Stream mutations (create/set_secret/rotate): per-account rate limit
   (0.5 req/s sustained, burst 10 → 429 / tool error). Same
   process-local caveat as above.
@@ -411,9 +424,13 @@ principal authenticated.
 - Ingest (M3): per-IP (20 req/s, burst 100) and per-stream (10 req/s,
   burst 50) rate limits; body ≤ 1 MiB (`NOTIMUX_MAX_BODY_BYTES`);
   `Meta` ≤ 16 keys / 1 KiB total.
-- Tokens: mint/revoke/list; revocation is effective on the next request;
-  rotation = mint new + revoke old; multiple concurrent tokens per
-  account are the supported pattern (CI and laptop coexisting).
+- Tokens: mint/revoke/list. A revoked token is rejected on the next
+  request. An open `events/stream` it started ends on the next delivery
+  check; a database error on that check is not a revoke. Webhook grants
+  it created are deleted. Another token on the same account is
+  unaffected. Rotation = mint new + revoke old; multiple concurrent
+  tokens per account are the supported pattern (CI and laptop
+  coexisting).
 
 ---
 
@@ -506,7 +523,8 @@ Config via env/flags: `NOTIMUX_ADDR`, `NOTIMUX_BASE_URL`, `NOTIMUX_DB`
 `NOTIMUX_FEEDS_ENABLED` (default on; false removes the RSS surface
 entirely), `NOTIMUX_MAX_PUSH_STREAMS` (default 64, floor 3),
 `NOTIMUX_CONFORMANCE_CONTROLS` (default off; test instances only),
-heartbeat/retry knobs. TLS termination in front
+`NOTIMUX_TRUSTED_PROXIES` (default empty; the reverse proxies allowed
+to set `X-Forwarded-For`), heartbeat/retry knobs. TLS termination in front
 (caddy/nginx); webhook-out requires `https` callbacks regardless.
 
 **Pre-SaaS checklist:** replace the process-local registration limiter

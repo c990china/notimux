@@ -14,7 +14,7 @@ same streams later without touching the machinery underneath.
 
 ## Status
 
-Pre-alpha, working end to end, **v0.1.0 pending** — M0–M7 are built:
+Pre-alpha, working end to end, **v0.1.1** — M0–M7 are built:
 the core log, MCP stream tools, all four ingest adapters, all three
 Events delivery modes (poll, push, webhook-out), conformance-graded
 against the official SEP-3415 suite (with recorded scores and failure

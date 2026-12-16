@@ -17,12 +17,17 @@ notimux, and — while it exists — the minimal fork of
 The load-bearing properties; full detail lives in [ROADMAP.md](ROADMAP.md):
 
 - **Inbound webhooks:** HMAC verified per source before anything is stored;
-  dedup on `(stream, event_id)`; raw-body size caps; unguessable stream IDs;
-  per-IP and per-stream rate limits. Each ingest adapter owns its own
-  sender-authentication and abuse model (ROADMAP §8).
+  a stream rejects deliveries until sender authentication is armed
+  (ROADMAP §8). Dedup on `(stream, event_id)`; raw-body size caps;
+  unguessable stream IDs; per-IP and per-stream rate limits. The client
+  address is the TCP peer. A client-supplied `X-Forwarded-For` is ignored
+  unless that peer is in `NOTIMUX_TRUSTED_PROXIES`. Each ingest adapter
+  owns its own sender-authentication and abuse model (ROADMAP §8).
 - **Accounts:** bearer tokens are CSPRNG-generated, stored hashed
   (SHA-256), compared in constant time; registration can be gated with an
-  invite code.
+  invite code. Revoking a token rejects the next request, ends an open
+  push stream it started, and deletes the webhook grants it created.
+  Another token on the same account is unaffected.
 - **Webhook-out delivery:** `https`-only callbacks; Standard Webhooks HMAC
   signatures with client-supplied per-subscription secrets; a verification
   handshake before delivery activates; SSRF countermeasures at delivery time

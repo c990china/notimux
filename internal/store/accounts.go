@@ -76,6 +76,35 @@ func (s *Store) AccountByTokenHash(ctx context.Context, tokenHash string) (core.
 	}, nil
 }
 
+// PrincipalByTokenHash resolves a non-revoked token to its account. It
+// does not write last_used_at — a delivery-time re-check must not turn
+// a read into a write, and a SQLITE_BUSY on that write must not be
+// confused with revocation.
+func (s *Store) PrincipalByTokenHash(ctx context.Context, tokenHash string) (core.Principal, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT t.id, a.id, a.name, a.created_at
+		FROM tokens t
+		JOIN accounts a ON a.id = t.account_id
+		WHERE t.token_hash = ? AND t.revoked_at IS NULL`,
+		tokenHash,
+	)
+	var tokenID, accountID, accountName, created string
+	if err := row.Scan(&tokenID, &accountID, &accountName, &created); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return core.Principal{}, auth.ErrUnauthorized
+		}
+		return core.Principal{}, fmt.Errorf("store: resolve token: %w", err)
+	}
+	createdAt, err := parseTime(created)
+	if err != nil {
+		return core.Principal{}, fmt.Errorf("store: resolve token: %w", err)
+	}
+	return core.Principal{
+		Account: core.Account{ID: accountID, Name: accountName, CreatedAt: createdAt},
+		TokenID: tokenID,
+	}, nil
+}
+
 // touchInterval throttles last_used_at updates so hot tokens are not
 // written on every authenticated request.
 const touchInterval = time.Minute

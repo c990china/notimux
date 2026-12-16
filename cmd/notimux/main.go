@@ -228,7 +228,9 @@ func serve(args []string) error {
 	// goroutine, stopped by the signal context with the server.
 	mcpSrv.StartDeliveryEngine(ctx)
 
-	apiHandler := api.New(cfg, st, svc, log).Handler()
+	apiSrv := api.New(cfg, st, svc, log)
+	apiSrv.SetSubscriptionRemover(b)
+	apiHandler := apiSrv.Handler()
 	root := http.NewServeMux()
 	root.Handle("/mcp", mcpSrv.Handler())
 	root.Handle("/hooks/", hooks)

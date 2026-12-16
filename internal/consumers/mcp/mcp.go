@@ -94,6 +94,9 @@ type Server struct {
 	deliveryClient *http.Client
 	// pushSlots counts live push streams per principal.
 	pushSlots *streamSlots
+	// tokenRevoked, when set, replaces the store lookup. Tests inject a
+	// database error so a busy lookup does not drop a live stream.
+	tokenRevoked func(context.Context, string) (bool, error)
 }
 
 // New builds the MCP server and registers the stream tools.
@@ -184,16 +187,61 @@ func (s *Server) principal(ctx context.Context, extra *mcp.RequestExtra) (core.A
 	if p, ok := auth.PrincipalFrom(ctx); ok {
 		return p.Account, nil
 	}
-	if extra != nil {
-		if tok, ok := auth.BearerFromHeader(extra.Header.Get("Authorization")); ok {
-			p, err := s.opts.Store.AccountByTokenHash(ctx, auth.HashToken(tok))
-			if err != nil {
-				return core.Account{}, err
-			}
-			return p.Account, nil
-		}
+	owner, _, err := s.caller(ctx, extra)
+	return owner, err
+}
+
+// caller resolves the account and the token id that authenticated it.
+// The token id comes from the middleware context, or from the
+// Authorization header when the context does not have one. The header
+// lookup does not write last_used_at. If neither yields a token id,
+// the call fails closed.
+func (s *Server) caller(ctx context.Context, extra *mcp.RequestExtra) (core.Account, string, error) {
+	if p, ok := auth.PrincipalFrom(ctx); ok && p.TokenID != "" {
+		return p.Account, p.TokenID, nil
 	}
-	return core.Account{}, auth.ErrUnauthorized
+	header := ""
+	if h, ok := auth.AuthorizationFrom(ctx); ok {
+		header = h
+	}
+	if header == "" && extra != nil {
+		header = extra.Header.Get("Authorization")
+	}
+	tok, ok := auth.BearerFromHeader(header)
+	if !ok {
+		return core.Account{}, "", auth.ErrUnauthorized
+	}
+	p, err := s.opts.Store.PrincipalByTokenHash(ctx, auth.HashToken(tok))
+	if err != nil {
+		return core.Account{}, "", err
+	}
+	if p.TokenID == "" {
+		return core.Account{}, "", auth.ErrUnauthorized
+	}
+	return p.Account, p.TokenID, nil
+}
+
+// requireCaller is caller with the errors a method handler returns.
+// A missing token does not open the call. A lookup error is not
+// reported as a revoke.
+func (s *Server) requireCaller(ctx context.Context, extra *mcp.RequestExtra) (core.Account, string, error) {
+	owner, tokenID, err := s.caller(ctx, extra)
+	if err != nil {
+		if errors.Is(err, auth.ErrUnauthorized) {
+			return core.Account{}, "", errForbidden("no authenticated principal")
+		}
+		return core.Account{}, "", errInternal("authentication unavailable")
+	}
+	return owner, tokenID, nil
+}
+
+// tokenIsRevoked reports whether the token that opened a stream is
+// gone or revoked. A database error is returned and is not a revoke.
+func (s *Server) tokenIsRevoked(ctx context.Context, tokenID string) (bool, error) {
+	if s.tokenRevoked != nil {
+		return s.tokenRevoked(ctx, tokenID)
+	}
+	return s.opts.Store.TokenRevoked(ctx, tokenID)
 }
 
 // log returns the event log behind the Events methods.
@@ -207,6 +255,8 @@ func (s *Server) registerTools() {
 	s.addRotateSecret()
 	s.addDeleteStream()
 	s.addWhoami()
+	s.addListSubscriptions()
+	s.addDeleteSubscription()
 }
 
 type createStreamIn struct {
@@ -381,6 +431,87 @@ func (s *Server) addWhoami() {
 			return nil, whoamiOut{}, err
 		}
 		return nil, whoamiOut{AgentID: owner.ID, Name: owner.Name, CreatedAt: owner.CreatedAt}, nil
+	})
+}
+
+// subscriptionView is a grant as listed. The signing secret is never
+// included — not in the struct, so it cannot leak into the tool result.
+type subscriptionView struct {
+	ID        string    `json:"id"`
+	StreamID  string    `json:"stream_id"`
+	EventName string    `json:"event_name"`
+	URL       string    `json:"url"`
+	ExpiresAt time.Time `json:"expires_at"`
+	Status    string    `json:"status"`
+}
+
+type listSubscriptionsOut struct {
+	Subscriptions []subscriptionView `json:"subscriptions"`
+}
+
+func (s *Server) addListSubscriptions() {
+	mcp.AddTool(s.sdk, &mcp.Tool{
+		Name:        "list_subscriptions",
+		Description: "List this account's webhook subscriptions. Returns id, stream, event name, URL, expiry, and status. Never the signing secret, and never another account's grants. Grants created before token attribution have no creator and survive token revoke; delete them here by id.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, listSubscriptionsOut, error) {
+		owner, err := s.principal(ctx, req.Extra)
+		if err != nil {
+			return nil, listSubscriptionsOut{}, err
+		}
+		subs, err := s.opts.Store.ListWebhookSubscriptionsByOwner(ctx, owner.ID)
+		if err != nil {
+			return nil, listSubscriptionsOut{}, errInternal("subscription store unavailable")
+		}
+		out := make([]subscriptionView, 0, len(subs))
+		for _, sub := range subs {
+			out = append(out, subscriptionView{
+				ID:        sub.ID,
+				StreamID:  sub.StreamID,
+				EventName: sub.EventName,
+				URL:       sub.URL,
+				ExpiresAt: sub.ExpiresAt,
+				Status:    sub.Status,
+			})
+		}
+		return nil, listSubscriptionsOut{Subscriptions: out}, nil
+	})
+}
+
+type deleteSubscriptionIn struct {
+	SubscriptionID string `json:"subscription_id" jsonschema:"the subscription id from list_subscriptions"`
+}
+
+type deleteSubscriptionOut struct {
+	Status string `json:"status"`
+}
+
+func (s *Server) addDeleteSubscription() {
+	mcp.AddTool(s.sdk, &mcp.Tool{
+		Name:        "delete_subscription",
+		Description: "Delete one of this account's webhook subscriptions by id and remove its delivery queue. A foreign or missing id is not found.",
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in deleteSubscriptionIn) (*mcp.CallToolResult, deleteSubscriptionOut, error) {
+		owner, err := s.principal(ctx, req.Extra)
+		if err != nil {
+			return nil, deleteSubscriptionOut{}, err
+		}
+		sub, err := s.opts.Store.DeleteWebhookSubscriptionForOwner(ctx, owner.ID, in.SubscriptionID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil, deleteSubscriptionOut{}, errors.New("no such subscription")
+			}
+			return nil, deleteSubscriptionOut{}, errInternal("subscription store unavailable")
+		}
+		if s.opts.Queue != nil {
+			if err := s.opts.Queue.Remove(ctx, sub.StreamID, sub.ID); err != nil {
+				return nil, deleteSubscriptionOut{}, errInternal("delivery queue unavailable")
+			}
+		}
+		s.opts.Logger.Info("webhook subscription removed",
+			"subscription_id", sub.ID,
+			"stream_id", sub.StreamID,
+			"owner_account", owner.ID,
+		)
+		return nil, deleteSubscriptionOut{Status: "deleted"}, nil
 	})
 }
 

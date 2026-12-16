@@ -35,8 +35,8 @@ func TestMigrateIdempotent(t *testing.T) {
 	if err := st.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count: %v", err)
 	}
-	if count != 5 {
-		t.Fatalf("expected 5 applied migrations, got %d", count)
+	if count != 6 {
+		t.Fatalf("expected 6 applied migrations, got %d", count)
 	}
 }
 
@@ -86,7 +86,7 @@ func TestAccountTokenLifecycle(t *testing.T) {
 	}
 
 	// Revocation stops authentication, and the revocation is visible.
-	if err := st.RevokeToken(ctx, acct.ID, tok.ID); err != nil {
+	if _, err := st.RevokeToken(ctx, acct.ID, tok.ID); err != nil {
 		t.Fatalf("revoke: %v", err)
 	}
 	if _, err := st.AccountByTokenHash(ctx, auth.HashToken(plaintext)); !errors.Is(err, auth.ErrUnauthorized) {
@@ -101,7 +101,7 @@ func TestAccountTokenLifecycle(t *testing.T) {
 	}
 
 	// Revoking again reports not found (already revoked).
-	if err := st.RevokeToken(ctx, acct.ID, tok.ID); !errors.Is(err, ErrNotFound) {
+	if _, err := st.RevokeToken(ctx, acct.ID, tok.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("double revoke: want ErrNotFound, got %v", err)
 	}
 }
@@ -252,7 +252,7 @@ func TestRevokeForeignToken(t *testing.T) {
 	_ = bob
 
 	// Bob cannot revoke Alice's token, and cannot tell it exists.
-	if err := st.RevokeToken(ctx, bob.ID, lookupTokenID(t, st, plaintext)); !errors.Is(err, ErrNotFound) {
+	if _, err := st.RevokeToken(ctx, bob.ID, lookupTokenID(t, st, plaintext)); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("foreign revoke: want ErrNotFound, got %v", err)
 	}
 	// Alice still authenticates.

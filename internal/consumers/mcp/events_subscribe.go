@@ -186,9 +186,11 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 		return nil, errInternal("webhook delivery is not enabled on this server")
 	}
 	// Same bar as poll (delivery-time re-checks come with the engine).
-	owner, err := s.principal(ctx, nil)
+	// The creating token is stored on the grant. A missing token id
+	// does not open a grant we could not later attribute.
+	owner, tokenID, err := s.requireCaller(ctx, nil)
 	if err != nil {
-		return nil, errForbidden("no authenticated principal")
+		return nil, err
 	}
 	et, ok := lookupEventType(params.Name)
 	if !ok {
@@ -242,19 +244,23 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 	// a fresh secret and TTL take effect, and a changed secret keeps
 	// the previous one valid for the rotation grace.
 	sub := store.WebhookSubscription{
-		ID:           subscriptionID(owner.ID, params.Delivery.URL, et.Name, canon),
-		OwnerAccount: owner.ID,
-		StreamID:     args.Stream,
-		URL:          params.Delivery.URL,
-		EventName:    et.Name,
-		Arguments:    canon,
-		Secret:       params.Delivery.Secret,
-		Status:       status,
-		ExpiresAt:    now.Add(ttl),
-		CreatedAt:    now,
-		UpdatedAt:    now,
+		ID:             subscriptionID(owner.ID, params.Delivery.URL, et.Name, canon),
+		OwnerAccount:   owner.ID,
+		StreamID:       args.Stream,
+		URL:            params.Delivery.URL,
+		EventName:      et.Name,
+		Arguments:      canon,
+		Secret:         params.Delivery.Secret,
+		Status:         status,
+		ExpiresAt:      now.Add(ttl),
+		CreatedAt:      now,
+		UpdatedAt:      now,
+		CreatedByToken: tokenID,
 	}
 	if err := s.opts.Store.UpsertWebhookSubscription(ctx, &sub, secretRotationGrace); err != nil {
+		if errors.Is(err, store.ErrCreatorRevoked) {
+			return nil, errForbidden("access revoked")
+		}
 		return nil, errInternal("subscription store unavailable")
 	}
 
@@ -278,6 +284,15 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 	// duplicates; a reactivation resumes its pending set.
 	if err := s.opts.Queue.Ensure(ctx, args.Stream, sub.ID, currentTail(ctx, s, args.Stream)); err != nil {
 		return nil, errInternal("delivery queue unavailable")
+	}
+	// Revoke may have deleted the grant between the upsert and the
+	// queue provision. Do not leave a consumer for a row that is gone
+	// or whose creator is already revoked.
+	if gone, err := s.grantGone(ctx, sub.ID); err != nil {
+		return nil, errInternal("subscription store unavailable")
+	} else if gone {
+		_ = s.opts.Queue.Remove(ctx, args.Stream, sub.ID)
+		return nil, errForbidden("access revoked")
 	}
 	wm, err := s.opts.Queue.Watermark(ctx, args.Stream, sub.ID)
 	if err != nil {
@@ -309,6 +324,33 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 			LastError:      sub.LastError,
 		},
 	}, nil
+}
+
+// grantGone reports whether the grant is missing or its creator token
+// is revoked. A revoked creator's row is deleted so the engine cannot
+// deliver it. A lookup error is not treated as gone.
+func (s *Server) grantGone(ctx context.Context, id string) (bool, error) {
+	row, err := s.opts.Store.GetWebhookSubscription(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if row.CreatedByToken == "" {
+		return false, nil
+	}
+	revoked, err := s.opts.Store.TokenRevoked(ctx, row.CreatedByToken)
+	if err != nil {
+		return false, err
+	}
+	if !revoked {
+		return false, nil
+	}
+	if err := s.opts.Store.DeleteWebhookSubscription(ctx, id); err != nil && !errors.Is(err, store.ErrNotFound) {
+		return false, err
+	}
+	return true, nil
 }
 
 // currentTail is the grant's null-cursor start position for a fresh

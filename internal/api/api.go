@@ -5,6 +5,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +29,12 @@ import (
 // maxBody limits JSON request bodies on this surface.
 const maxBody = 4 << 10 // 4 KiB
 
+// SubscriptionRemover drops a webhook delivery consumer after its grant
+// is deleted. The store does not know about the queue.
+type SubscriptionRemover interface {
+	Remove(ctx context.Context, streamID, subID string) error
+}
+
 // Server builds the /v1 route table.
 type Server struct {
 	cfg     config.Config
@@ -36,11 +43,20 @@ type Server struct {
 	log     *slog.Logger
 	ips     *ipLimiters
 	trusted []netip.Prefix
+	subs    SubscriptionRemover
 }
 
 // New creates a Server.
 func New(cfg config.Config, st *store.Store, svc *streams.Service, log *slog.Logger) *Server {
 	return &Server{cfg: cfg, store: st, streams: svc, log: log, ips: newIPLimiters(), trusted: cfg.TrustedProxies}
+}
+
+// SetSubscriptionRemover wires the delivery queue so a revoked token's
+// webhook consumers are removed with the grants. Nil skips the queue
+// call; the rows are still deleted, and an in-flight delivery re-reads
+// the row before it POSTs.
+func (s *Server) SetSubscriptionRemover(r SubscriptionRemover) {
+	s.subs = r
 }
 
 // Handler builds the route table.
@@ -52,6 +68,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/tokens", s.auth(s.handleCreateToken))
 	mux.HandleFunc("GET /v1/tokens", s.auth(s.handleListTokens))
 	mux.HandleFunc("DELETE /v1/tokens/{id}", s.auth(s.handleRevokeToken))
+	mux.HandleFunc("GET /v1/subscriptions", s.auth(s.handleListSubscriptions))
+	mux.HandleFunc("DELETE /v1/subscriptions/{id}", s.auth(s.handleDeleteSubscription))
 	mux.HandleFunc("POST /v1/streams", s.auth(s.handleCreateStream))
 	mux.HandleFunc("GET /v1/streams", s.auth(s.handleListStreams))
 	mux.HandleFunc("GET /v1/streams/{id}", s.auth(s.handleGetStream))
@@ -200,7 +218,7 @@ func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "invalid or missing bearer token")
 		return
 	}
-	err := s.store.RevokeToken(r.Context(), p.Account.ID, r.PathValue("id"))
+	grants, err := s.store.RevokeToken(r.Context(), p.Account.ID, r.PathValue("id"))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "no such token")
@@ -209,8 +227,79 @@ func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, r, err)
 		return
 	}
+	s.removeGrants(r.Context(), grants)
 	s.log.Info("token revoked", "account_id", p.Account.ID, "token_id", r.PathValue("id"))
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// subscriptionView is a grant as listed. The signing secret is never
+// included.
+type subscriptionView struct {
+	ID        string    `json:"id"`
+	StreamID  string    `json:"stream_id"`
+	EventName string    `json:"event_name"`
+	URL       string    `json:"url"`
+	ExpiresAt time.Time `json:"expires_at"`
+	Status    string    `json:"status"`
+}
+
+func subscriptionViews(subs []store.WebhookSubscription) []subscriptionView {
+	out := make([]subscriptionView, 0, len(subs))
+	for _, sub := range subs {
+		out = append(out, subscriptionView{
+			ID:        sub.ID,
+			StreamID:  sub.StreamID,
+			EventName: sub.EventName,
+			URL:       sub.URL,
+			ExpiresAt: sub.ExpiresAt,
+			Status:    sub.Status,
+		})
+	}
+	return out
+}
+
+func (s *Server) handleListSubscriptions(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFrom(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "invalid or missing bearer token")
+		return
+	}
+	subs, err := s.store.ListWebhookSubscriptionsByOwner(r.Context(), p.Account.ID)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"subscriptions": subscriptionViews(subs)})
+}
+
+func (s *Server) handleDeleteSubscription(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFrom(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "invalid or missing bearer token")
+		return
+	}
+	sub, err := s.store.DeleteWebhookSubscriptionForOwner(r.Context(), p.Account.ID, r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "no such subscription")
+			return
+		}
+		s.serverError(w, r, err)
+		return
+	}
+	s.removeGrants(r.Context(), []store.RevokedGrant{{ID: sub.ID, StreamID: sub.StreamID}})
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) removeGrants(ctx context.Context, grants []store.RevokedGrant) {
+	if s.subs == nil {
+		return
+	}
+	for _, g := range grants {
+		if err := s.subs.Remove(ctx, g.StreamID, g.ID); err != nil {
+			s.log.Error("webhook consumer remove failed", "subscription_id", g.ID, "err", err)
+		}
+	}
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {

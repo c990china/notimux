@@ -90,6 +90,7 @@ type Resolver interface {
 }
 
 type ctxKey struct{}
+type authzKey struct{}
 
 // WithPrincipal returns a context carrying p.
 func WithPrincipal(ctx context.Context, p core.Principal) context.Context {
@@ -100,6 +101,19 @@ func WithPrincipal(ctx context.Context, p core.Principal) context.Context {
 func PrincipalFrom(ctx context.Context) (core.Principal, bool) {
 	p, ok := ctx.Value(ctxKey{}).(core.Principal)
 	return p, ok
+}
+
+// WithAuthorization returns a context carrying the raw Authorization
+// header. A delivery-time path that does not have a token id can hash
+// it without calling AccountByTokenHash, which writes last_used_at.
+func WithAuthorization(ctx context.Context, header string) context.Context {
+	return context.WithValue(ctx, authzKey{}, header)
+}
+
+// AuthorizationFrom returns the Authorization header stashed in ctx.
+func AuthorizationFrom(ctx context.Context) (string, bool) {
+	v, ok := ctx.Value(authzKey{}).(string)
+	return v, ok && v != ""
 }
 
 // Middleware authenticates Bearer tokens and places the principal in the
@@ -128,7 +142,9 @@ func Middleware(resolve Resolver, logger *slog.Logger) func(http.Handler) http.H
 				reject("invalid or revoked token")
 				return
 			}
-			next.ServeHTTP(w, r.WithContext(WithPrincipal(r.Context(), p)))
+			ctx := WithPrincipal(r.Context(), p)
+			ctx = WithAuthorization(ctx, r.Header.Get("Authorization"))
+			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
 }

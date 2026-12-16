@@ -114,9 +114,12 @@ func (s *Server) registerEventsStream() {
 // notifications/events/terminated when the cause is revocation.
 func (s *Server) streamEvents(ctx context.Context, ss *mcp.ServerSession, params *StreamEventsParams) (*StreamEventsResult, error) {
 	// Authorization — same bar as poll, re-checked during delivery.
-	owner, err := s.principal(ctx, nil)
+	// The token id is captured now. A missing id does not open the
+	// stream. The tick re-reads revoked_at for this id and does not
+	// call AccountByTokenHash (that writes last_used_at).
+	owner, tokenID, err := s.requireCaller(ctx, nil)
 	if err != nil {
-		return nil, errForbidden("no authenticated principal")
+		return nil, err
 	}
 	et, ok := lookupEventType(params.Name)
 	if !ok {
@@ -241,13 +244,15 @@ func (s *Server) streamEvents(ctx context.Context, ss *mcp.ServerSession, params
 		case <-ticker.C:
 			// Delivery-time authorization: on every batch and every
 			// heartbeat, the stream must still exist and still belong
-			// to the caller (spec: re-check at delivery; terminate on
-			// revoke).
+			// to the caller, and the token that opened the stream must
+			// still be live (spec: re-check at delivery; terminate on
+			// revoke). A database error on the token lookup is not a
+			// revoke — SQLITE_BUSY must not drop a live stream.
 			envs, err := s.log().Read(ctx, args.Stream, lastSeq, 256)
 			if err != nil {
 				return finalFrameIfKnown(subID, hasSubID), nil
 			}
-			if cur, err := s.opts.Store.GetStream(ctx, args.Stream); err != nil || cur.OwnerAccount != owner.ID {
+			terminate := func() (*StreamEventsResult, error) {
 				_ = send(notificationTerminated, &eventsTerminatedParams{
 					Error: jsonrpc.Error{
 						Code:    codeForbidden,
@@ -256,6 +261,17 @@ func (s *Server) streamEvents(ctx context.Context, ss *mcp.ServerSession, params
 					},
 				})
 				return finalFrameIfKnown(subID, hasSubID), nil
+			}
+			if cur, err := s.opts.Store.GetStream(ctx, args.Stream); err != nil || cur.OwnerAccount != owner.ID {
+				return terminate()
+			}
+			revoked, err := s.tokenIsRevoked(ctx, tokenID)
+			if err != nil {
+				if s.opts.Logger != nil {
+					s.opts.Logger.Warn("token revoke check failed", "err", err)
+				}
+			} else if revoked {
+				return terminate()
 			}
 
 			for _, env := range envs {

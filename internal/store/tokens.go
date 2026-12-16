@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
@@ -76,25 +78,93 @@ func (s *Store) ListTokens(ctx context.Context, accountID string) ([]Token, erro
 	return tokens, nil
 }
 
-// RevokeToken revokes one of an account's tokens. A token that does not
-// exist, is already revoked, or belongs to a different account reports
-// ErrNotFound — callers cannot distinguish foreign tokens from missing
-// ones.
-func (s *Store) RevokeToken(ctx context.Context, accountID, tokenID string) error {
-	res, err := s.db.ExecContext(ctx, `
+// RevokedGrant is a webhook subscription deleted because its creator
+// token was revoked. The store does not know about the delivery queue;
+// the caller that owns it removes the consumer.
+type RevokedGrant struct {
+	ID       string
+	StreamID string
+}
+
+// RevokeToken revokes one of an account's tokens and deletes the webhook
+// grants that token created. A token that does not exist, is already
+// revoked, or belongs to a different account reports ErrNotFound —
+// callers cannot distinguish foreign tokens from missing ones. Grants
+// with no creator (rows written before attribution) are left in place.
+func (s *Store) RevokeToken(ctx context.Context, accountID, tokenID string) ([]RevokedGrant, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("store: revoke token: %w", err)
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(ctx, `
 		UPDATE tokens SET revoked_at = ?
 		WHERE id = ? AND account_id = ? AND revoked_at IS NULL`,
 		formatTime(time.Now()), tokenID, accountID,
 	)
 	if err != nil {
-		return fmt.Errorf("store: revoke token: %w", err)
+		return nil, fmt.Errorf("store: revoke token: %w", err)
 	}
-	if n, err := res.RowsAffected(); err != nil {
-		return fmt.Errorf("store: revoke token: %w", err)
-	} else if n == 0 {
-		return ErrNotFound
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, fmt.Errorf("store: revoke token: %w", err)
 	}
-	return nil
+	if n == 0 {
+		return nil, ErrNotFound
+	}
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, stream_id FROM webhook_subscriptions
+		WHERE owner_account = ? AND created_by_token = ?`,
+		accountID, tokenID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("store: revoke token: %w", err)
+	}
+	var grants []RevokedGrant
+	for rows.Next() {
+		var g RevokedGrant
+		if err := rows.Scan(&g.ID, &g.StreamID); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store: revoke token: %w", err)
+		}
+		grants = append(grants, g)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("store: revoke token: %w", err)
+	}
+	rows.Close()
+
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM webhook_subscriptions
+		WHERE owner_account = ? AND created_by_token = ?`,
+		accountID, tokenID,
+	); err != nil {
+		return nil, fmt.Errorf("store: revoke token: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("store: revoke token: %w", err)
+	}
+	return grants, nil
+}
+
+// TokenRevoked reports whether tokenID is missing or has revoked_at set.
+// A database error is returned and is not itself a revoke. The lookup
+// does not write last_used_at.
+func (s *Store) TokenRevoked(ctx context.Context, tokenID string) (bool, error) {
+	var revoked sql.NullString
+	err := s.db.QueryRowContext(ctx,
+		`SELECT revoked_at FROM tokens WHERE id = ?`, tokenID,
+	).Scan(&revoked)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return true, nil
+		}
+		return false, fmt.Errorf("store: token revoked: %w", err)
+	}
+	return revoked.Valid && revoked.String != "", nil
 }
 
 func parseTimePtr(s *string) *time.Time {

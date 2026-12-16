@@ -26,6 +26,10 @@ const (
 	WebhookSubActive  = "active"
 )
 
+// ErrCreatorRevoked is returned when a refresh would update a grant
+// whose creating token is already revoked. The row is not extended.
+var ErrCreatorRevoked = errors.New("store: subscription creator revoked")
+
 // WebhookSubscription is one webhook-out grant: the key
 // (owner, url, event_name, arguments) is the subscription identity —
 // re-subscribing it is an idempotent refresh that keeps the id.
@@ -46,17 +50,32 @@ type WebhookSubscription struct {
 	LastErrorAt       *time.Time
 	CreatedAt         time.Time
 	UpdatedAt         time.Time
+	// CreatedByToken is the bearer that created the grant. Empty means
+	// the row predates attribution and is not deleted on revoke.
+	CreatedByToken string
 }
 
 // UpsertWebhookSubscription idempotently creates or refreshes the
 // subscription keyed on (owner, url, event_name, arguments): a conflict
-// keeps the existing row's id, delivery status, and created_at, and
-// takes the caller's secret, status, and expiry. When the secret
-// changes, the replaced one moves into prev_secret with a grace
-// window (SEP-3415 rotation: in-flight deliveries verify under
-// either). The stored row is read back into sub so the caller sees the
-// surviving identity.
+// keeps the existing row's id, delivery status, created_at, and
+// created_by_token, and takes the caller's secret, status, and expiry.
+// A refresh does not adopt the grant. When the secret changes, the
+// replaced one moves into prev_secret with a grace window (SEP-3415
+// rotation: in-flight deliveries verify under either). A grant whose
+// creator is already revoked is not extended — ErrCreatorRevoked, and
+// the dead row is removed so the identity key is free for a later
+// subscribe. The stored row is read back into sub so the caller sees
+// the surviving identity.
 func (s *Store) UpsertWebhookSubscription(ctx context.Context, sub *WebhookSubscription, rotationGrace time.Duration) error {
+	if sub.CreatedByToken != "" {
+		revoked, err := s.TokenRevoked(ctx, sub.CreatedByToken)
+		if err != nil {
+			return err
+		}
+		if revoked {
+			return ErrCreatorRevoked
+		}
+	}
 	stored := sub.Secret
 	if s.gcm != nil {
 		sealed, err := sealConfig(s.gcm, []byte(sub.Secret))
@@ -65,12 +84,16 @@ func (s *Store) UpsertWebhookSubscription(ctx context.Context, sub *WebhookSubsc
 		}
 		stored = sealed
 	}
+	var createdBy any
+	if sub.CreatedByToken != "" {
+		createdBy = sub.CreatedByToken
+	}
 	prevExpires := time.Now().Add(rotationGrace)
 	if _, err := s.db.ExecContext(ctx, `
 		INSERT INTO webhook_subscriptions
 			(id, owner_account, stream_id, url, event_name, arguments,
-			 secret, status, expires_at, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 secret, status, expires_at, created_at, updated_at, created_by_token)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(owner_account, url, event_name, arguments) DO UPDATE SET
 			secret     = excluded.secret,
 			status     = excluded.status,
@@ -83,16 +106,41 @@ func (s *Store) UpsertWebhookSubscription(ctx context.Context, sub *WebhookSubsc
 			prev_secret_expires = CASE
 				WHEN webhook_subscriptions.secret = excluded.secret
 				THEN webhook_subscriptions.prev_secret_expires
-				ELSE ? END`,
+				ELSE ? END
+		WHERE webhook_subscriptions.created_by_token IS NULL
+		   OR EXISTS (
+				SELECT 1 FROM tokens
+				WHERE tokens.id = webhook_subscriptions.created_by_token
+				  AND tokens.revoked_at IS NULL
+		   )`,
 		sub.ID, sub.OwnerAccount, sub.StreamID, sub.URL, sub.EventName, sub.Arguments,
 		stored, sub.Status, formatTime(sub.ExpiresAt), formatTime(sub.CreatedAt), formatTime(sub.UpdatedAt),
+		createdBy,
 		formatTime(prevExpires),
 	); err != nil {
 		return fmt.Errorf("store: upsert webhook subscription: %w", err)
 	}
 	row, err := s.GetWebhookSubscriptionByKey(ctx, sub.OwnerAccount, sub.URL, sub.EventName, sub.Arguments)
 	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			// Revoke deleted the row between the write and the read.
+			return ErrCreatorRevoked
+		}
 		return err
+	}
+	if row.CreatedByToken != "" {
+		revoked, err := s.TokenRevoked(ctx, row.CreatedByToken)
+		if err != nil {
+			return err
+		}
+		if revoked {
+			// The conflict update was skipped. Drop the dead grant so
+			// the identity key does not stay occupied.
+			if err := s.DeleteWebhookSubscription(ctx, row.ID); err != nil && !errors.Is(err, ErrNotFound) {
+				return err
+			}
+			return ErrCreatorRevoked
+		}
 	}
 	*sub = row
 	return nil
@@ -115,6 +163,14 @@ func (s *Store) GetWebhookSubscriptionByKey(ctx context.Context, owner, url, eve
 // engine pass splits active from expired and sweeps the difference.
 func (s *Store) ListWebhookSubscriptions(ctx context.Context) ([]WebhookSubscription, error) {
 	return s.queryWebhookSubscriptions(ctx, webhookCols+` WHERE status <> ?`, WebhookSubPending)
+}
+
+// ListWebhookSubscriptionsByOwner returns one account's grants, oldest
+// first. The signing secret is on the struct for store callers; faces
+// that list grants must not return it.
+func (s *Store) ListWebhookSubscriptionsByOwner(ctx context.Context, owner string) ([]WebhookSubscription, error) {
+	return s.queryWebhookSubscriptions(ctx, webhookCols+`
+		WHERE owner_account = ? ORDER BY created_at, id`, owner)
 }
 
 // ListStalePendingWebhookSubscriptions returns pending rows not
@@ -171,6 +227,24 @@ func (s *Store) MarkWebhookError(ctx context.Context, id, category string, at ti
 		return fmt.Errorf("store: mark webhook error: %w", err)
 	}
 	return nil
+}
+
+// DeleteWebhookSubscriptionForOwner removes a subscription if it
+// belongs to owner. A foreign or missing id is ErrNotFound — callers
+// cannot tell them apart. The deleted row is returned so the caller
+// can drop the delivery consumer.
+func (s *Store) DeleteWebhookSubscriptionForOwner(ctx context.Context, owner, id string) (WebhookSubscription, error) {
+	sub, err := s.GetWebhookSubscription(ctx, id)
+	if err != nil {
+		return WebhookSubscription{}, err
+	}
+	if sub.OwnerAccount != owner {
+		return WebhookSubscription{}, ErrNotFound
+	}
+	if err := s.DeleteWebhookSubscription(ctx, id); err != nil {
+		return WebhookSubscription{}, err
+	}
+	return sub, nil
 }
 
 // DeleteWebhookSubscription removes a subscription by id.
@@ -237,7 +311,7 @@ const webhookCols = `
 	SELECT id, owner_account, stream_id, url, event_name, arguments,
 	       secret, prev_secret, prev_secret_expires, status, expires_at,
 	       last_delivery_at, last_error, last_error_at, created_at,
-	       updated_at
+	       updated_at, created_by_token
 	FROM webhook_subscriptions`
 
 func (s *Store) queryWebhookSubscription(ctx context.Context, query string, args ...any) (WebhookSubscription, error) {
@@ -296,11 +370,11 @@ func (s *Store) unsealWebhookSecret(sub *WebhookSubscription) error {
 func scanWebhookSubscription(row interface{ Scan(...any) error }) (WebhookSubscription, error) {
 	var sub WebhookSubscription
 	var expiresAt, createdAt, updatedAt string
-	var prevSecret, prevSecretExpires, lastDelivery, lastError, lastErrorAt sql.NullString
+	var prevSecret, prevSecretExpires, lastDelivery, lastError, lastErrorAt, createdBy sql.NullString
 	if err := row.Scan(
 		&sub.ID, &sub.OwnerAccount, &sub.StreamID, &sub.URL, &sub.EventName, &sub.Arguments,
 		&sub.Secret, &prevSecret, &prevSecretExpires, &sub.Status, &expiresAt,
-		&lastDelivery, &lastError, &lastErrorAt, &createdAt, &updatedAt,
+		&lastDelivery, &lastError, &lastErrorAt, &createdAt, &updatedAt, &createdBy,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return WebhookSubscription{}, ErrNotFound
@@ -309,6 +383,7 @@ func scanWebhookSubscription(row interface{ Scan(...any) error }) (WebhookSubscr
 	}
 	sub.PrevSecret = prevSecret.String
 	sub.PrevSecretExpires = nullableTime(prevSecretExpires)
+	sub.CreatedByToken = createdBy.String
 	var err error
 	if sub.ExpiresAt, err = parseTime(expiresAt); err != nil {
 		return WebhookSubscription{}, fmt.Errorf("store: scan webhook subscription: %w", err)

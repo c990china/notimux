@@ -113,6 +113,17 @@ receipt; recreate the stream, then the automation.
   `timeout`, `tls_error`, `http_4xx`, `http_5xx`) — never raw endpoint
   responses.
 
+## Revoking a token
+
+`DELETE /v1/tokens/{id}` stops that token. An open `events/stream` it
+started ends on the next check. Webhook grants it created are deleted.
+Another token on the same account is unaffected: its push stream stays
+up, and its grants still deliver. Grants created before this
+attribution have no creator and are not deleted. `list_subscriptions`
+and `delete_subscription` (also `GET` / `DELETE /v1/subscriptions`)
+list and remove those by id. They return the URL and never the signing
+secret, and a foreign id is not found.
+
 ## Feeds
 
 `{base_url}/feeds/{stream_id}.rss` — metadata-only items ("delivery

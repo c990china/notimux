@@ -144,7 +144,7 @@ func TestMCPToolsOverHTTP(t *testing.T) {
 	ts, st, _, _ := newTestStack(t, Options{})
 	cs, _ := registerAndConnect(ctx, t, ts, st, "ci-bot")
 
-	// All seven tools are listed.
+	// All nine tools are listed.
 	tools, err := cs.ListTools(ctx, nil)
 	if err != nil {
 		t.Fatalf("list tools: %v", err)
@@ -153,6 +153,7 @@ func TestMCPToolsOverHTTP(t *testing.T) {
 		"create_stream": false, "list_streams": false, "get_stream": false,
 		"set_stream_secret": false, "rotate_secret": false,
 		"delete_stream": false, "whoami": false,
+		"list_subscriptions": false, "delete_subscription": false,
 	}
 	for _, tool := range tools.Tools {
 		if _, ok := want[tool.Name]; ok {
@@ -370,7 +371,7 @@ func TestEventsAdvertisementOff(t *testing.T) {
 	cs, _ := registerAndConnect(ctx, t, ts, st, "caps")
 
 	res, err := cs.ListTools(ctx, nil)
-	if err != nil || len(res.Tools) != 7 {
+	if err != nil || len(res.Tools) != 9 {
 		t.Fatalf("tools/list: %v, %d tools", err, len(res.Tools))
 	}
 	// The events extension key must not appear in capabilities; check via

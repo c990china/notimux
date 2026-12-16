@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -323,6 +324,126 @@ func TestEventsStreamLifecycleOverSSE(t *testing.T) {
 	if id, _ := frameMetaOf(t, res)["io.modelcontextprotocol/subscriptionId"].(float64); int64(id) != subID {
 		t.Fatalf("final _meta.subscriptionId = %v", frameMetaOf(t, res))
 	}
+}
+
+func TestEventsStreamTokenRevoke(t *testing.T) {
+	ctx := context.Background()
+	ts, st, log, _ := newTestStack(t, Options{AdvertiseEvents: true})
+	acct, streamID, tokenA := streamWithSource(t, st, "github")
+	toks, err := st.ListTokens(ctx, acct.ID)
+	if err != nil || len(toks) != 1 {
+		t.Fatalf("tokens: %+v, %v", toks, err)
+	}
+	_, tokenB, err := st.CreateToken(ctx, acct.ID, "other")
+	if err != nil {
+		t.Fatalf("token b: %v", err)
+	}
+
+	clientA := newPushSSEClient(t, ts.URL+"/mcp", tokenA)
+	clientA.discover(ctx)
+	respA := clientA.stream(ctx, streamParams("github.webhook", streamID, "", 1000))
+	defer respA.Body.Close()
+	readerA := bufio.NewReader(respA.Body)
+	assertActive(t, clientA.readFrame(readerA), false, 1000, 2)
+
+	clientB := newPushSSEClient(t, ts.URL+"/mcp", tokenB)
+	clientB.discover(ctx)
+	respB := clientB.stream(ctx, streamParams("github.webhook", streamID, "", 1000))
+	defer respB.Body.Close()
+	readerB := bufio.NewReader(respB.Body)
+	assertActive(t, clientB.readFrame(readerB), false, 1000, 2)
+
+	if _, err := st.RevokeToken(ctx, acct.ID, toks[0].ID); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	var terminated map[string]any
+	for time.Now().Before(deadline) {
+		msg := clientA.readFrame(readerA)
+		if frameMethod(msg) == notificationTerminated {
+			terminated = msg
+			break
+		}
+	}
+	if terminated == nil {
+		t.Fatal("revoked token's stream did not terminate")
+	}
+	tp := frameParams(t, terminated)
+	errObj, ok := tp["error"].(map[string]any)
+	if !ok || errObj["code"] != float64(codeForbidden) {
+		t.Fatalf("terminated error: %v", tp["error"])
+	}
+	raw, _ := json.Marshal(terminated)
+	if strings.Contains(string(raw), toks[0].ID) {
+		t.Fatalf("terminated frame names the token: %s", raw)
+	}
+
+	// A new request with the revoked token is rejected before a stream opens.
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+tokenA)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("revoked token request: status %d, want 401", resp.StatusCode)
+	}
+
+	// B's stream on the same account stays up and still receives.
+	appendEnvelope(t, log, streamID, "evt_b_live", time.Now().UTC())
+	deadline = time.Now().Add(5 * time.Second)
+	var gotB bool
+	for time.Now().Before(deadline) {
+		msg := clientB.readFrame(readerB)
+		switch frameMethod(msg) {
+		case notificationEvent:
+			assertEvent(t, msg, "evt_b_live", 2)
+			gotB = true
+		case notificationTerminated:
+			t.Fatal("other token's stream terminated")
+		}
+		if gotB {
+			break
+		}
+	}
+	if !gotB {
+		t.Fatal("other token's stream did not receive the event")
+	}
+}
+
+func TestEventsStreamTokenLookupErrorDoesNotTerminate(t *testing.T) {
+	ctx := context.Background()
+	ts, st, log, srv := newTestStack(t, Options{AdvertiseEvents: true})
+	_, streamID, token := streamWithSource(t, st, "github")
+	srv.tokenRevoked = func(context.Context, string) (bool, error) {
+		return false, errors.New("sqlite busy")
+	}
+
+	client := newPushSSEClient(t, ts.URL+"/mcp", token)
+	client.discover(ctx)
+	resp := client.stream(ctx, streamParams("github.webhook", streamID, "", 1000))
+	defer resp.Body.Close()
+	reader := bufio.NewReader(resp.Body)
+	assertActive(t, client.readFrame(reader), false, 1000, 2)
+
+	appendEnvelope(t, log, streamID, "evt_busy", time.Now().UTC())
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		msg := client.readFrame(reader)
+		switch frameMethod(msg) {
+		case notificationEvent:
+			assertEvent(t, msg, "evt_busy", 2)
+			return
+		case notificationTerminated:
+			t.Fatal("lookup error terminated the stream")
+		}
+	}
+	t.Fatal("event did not arrive while the token lookup was failing")
 }
 
 func TestEventsStreamReplayAndTruncation(t *testing.T) {

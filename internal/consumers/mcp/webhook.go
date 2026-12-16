@@ -257,6 +257,13 @@ func (e *webhookEngine) deliver(ctx context.Context, sub store.WebhookSubscripti
 		if ctx.Err() != nil {
 			return
 		}
+		// Revoke deletes the row. Re-read before any POST so an
+		// in-flight batch cannot send one more. A lookup error is not
+		// a revoke — skip this tick and let the broker redeliver.
+		ok, err := e.stillGranted(ctx, sub.ID)
+		if err != nil || !ok {
+			return
+		}
 		// A forward jump means positions in between will never arrive
 		// (eviction or abandonment). One advisory envelope before the
 		// event, best-effort: its failure changes nothing about the
@@ -330,6 +337,16 @@ func (e *webhookEngine) attempt(ctx context.Context, sub store.WebhookSubscripti
 		e.msgIDs[mkey] = minted
 	}
 
+	// The row can vanish between the batch check and this POST.
+	granted, gerr := e.stillGranted(ctx, sub.ID)
+	if gerr != nil {
+		_ = due.Nak(ctx, e.retry(due.Attempts()))
+		return
+	}
+	if !granted {
+		return
+	}
+
 	resp, err := e.post(pctx, sub, secrets, id, body)
 	if err == nil {
 		defer resp.Body.Close()
@@ -394,6 +411,19 @@ func deliveryErrorCategory(resp *http.Response, err error) string {
 		return "http_5xx"
 	}
 	return "http_4xx"
+}
+
+// stillGranted re-reads the grant. A missing row is stop. A lookup
+// error is returned and is not a revoke.
+func (e *webhookEngine) stillGranted(ctx context.Context, id string) (bool, error) {
+	_, err := e.s.opts.Store.GetWebhookSubscription(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // terminate revokes a subscription: one best-effort signed terminated

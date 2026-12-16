@@ -34,7 +34,7 @@ func (a StripeAdapter) Configure(_ context.Context, req ConfigureRequest) (Confi
 	return ConfigureResult{
 		IngestConfig: cfg,
 		WebhookURL:   webhookURL(req.BaseURL, req.StreamID),
-		Instructions: "In the Stripe dashboard (Developers → Webhooks → Add endpoint), set Endpoint URL to webhook_url; then copy the Signing secret Stripe shows into set_stream_secret.",
+		Instructions: "In the Stripe dashboard (Developers → Webhooks → Add endpoint), set Endpoint URL to webhook_url; then copy the Signing secret Stripe shows into set_stream_secret. Deliveries are rejected until that secret is stored.",
 	}, nil
 }
 
@@ -45,8 +45,11 @@ func (a StripeAdapter) Rotate(_ context.Context, _ json.RawMessage, _ ConfigureR
 // SetSecret replaces the Stripe signing secret, keeping the previous one
 // valid for the grace window so in-flight deliveries signed with the old
 // key pass verification (ROADMAP.md §8).
-func (a StripeAdapter) SetSecret(_ context.Context, raw json.RawMessage, secret string) (json.RawMessage, error) {
-	if secret == "" {
+func (a StripeAdapter) SetSecret(_ context.Context, raw json.RawMessage, req SetSecretRequest) (json.RawMessage, error) {
+	if req.AcceptUnauthenticated {
+		return nil, fmt.Errorf("%w: stripe does not accept unauthenticated deliveries", ErrUnsupported)
+	}
+	if req.Secret == "" {
 		return nil, fmt.Errorf("ingest: stripe secret must be non-empty")
 	}
 	old, err := decodeConfig[stripeConfig](raw)
@@ -54,11 +57,19 @@ func (a StripeAdapter) SetSecret(_ context.Context, raw json.RawMessage, secret 
 		return nil, fmt.Errorf("ingest: stripe set secret: %w", err)
 	}
 	cfg := stripeConfig{
-		Secret:      secret,
+		Secret:      req.Secret,
 		PrevSecret:  old.Secret,
 		PrevExpires: time.Now().Add(RotationGrace),
 	}
 	return json.Marshal(cfg)
+}
+
+// Ready is true only after set_stream_secret has stored Stripe's signing
+// secret. create_stream returns a URL before that secret exists; the
+// endpoint must not accept POSTs until it does.
+func (a StripeAdapter) Ready(raw json.RawMessage) bool {
+	cfg, err := decodeConfig[stripeConfig](raw)
+	return err == nil && cfg.Secret != ""
 }
 
 func (a StripeAdapter) Status(raw json.RawMessage) (map[string]any, error) {

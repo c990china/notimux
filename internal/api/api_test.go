@@ -295,6 +295,24 @@ func TestStreamRoutesParity(t *testing.T) {
 		t.Fatalf("set secret: status = %d", w.Code)
 	}
 
+	// An empty secret is a client error, not a 500, and does not disarm.
+	w = authed(t, h, http.MethodPost, "/v1/streams", token, `{"name":"catch","source":"generic"}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create generic stream: %d %s", w.Code, w.Body.String())
+	}
+	var generic struct {
+		Stream struct {
+			StreamID string `json:"stream_id"`
+		} `json:"stream"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &generic)
+	if w := authed(t, h, http.MethodPost, "/v1/streams/"+generic.Stream.StreamID+"/secret", token, `{"secret":""}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("empty secret: status = %d body %s", w.Code, w.Body.String())
+	}
+	if w := authed(t, h, http.MethodPost, "/v1/streams/"+generic.Stream.StreamID+"/secret", token, `{"secret":"tok","accept_unauthenticated":true}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("secret and flag: status = %d body %s", w.Code, w.Body.String())
+	}
+
 	// Errors: bad source 400, unknown stream 404, unauthenticated 401.
 	if w := authed(t, h, http.MethodPost, "/v1/streams", token, `{"name":"x","source":"pigeon"}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("bad source: status = %d", w.Code)

@@ -278,11 +278,13 @@ func (s *Server) handleGetStream(w http.ResponseWriter, r *http.Request) {
 }
 
 type setSecretRequest struct {
-	Secret string `json:"secret"`
+	Secret                string `json:"secret"`
+	AcceptUnauthenticated bool   `json:"accept_unauthenticated"`
 }
 
 // handleSetStreamSecret stores a provider-generated secret (stripe-style)
-// or shared token (generic; empty clears it).
+// or a replacement shared token (generic). An empty secret is rejected.
+// accept_unauthenticated is the generic-only opt-in to no token.
 func (s *Server) handleSetStreamSecret(w http.ResponseWriter, r *http.Request) {
 	owner, ok := principal(w, r)
 	if !ok {
@@ -293,7 +295,10 @@ func (s *Server) handleSetStreamSecret(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.streams.SetSecret(r.Context(), owner, r.PathValue("id"), req.Secret); err != nil {
+	if err := s.streams.SetSecret(r.Context(), owner, r.PathValue("id"), streams.SetSecretRequest{
+		Secret:                req.Secret,
+		AcceptUnauthenticated: req.AcceptUnauthenticated,
+	}); err != nil {
 		s.streamError(w, r, err)
 		return
 	}
@@ -333,7 +338,7 @@ func (s *Server) streamError(w http.ResponseWriter, r *http.Request, err error) 
 	switch {
 	case errors.Is(err, streams.ErrNotFound):
 		writeError(w, http.StatusNotFound, "no such stream")
-	case errors.Is(err, streams.ErrBadSource):
+	case errors.Is(err, streams.ErrBadSource), errors.Is(err, streams.ErrInvalid):
 		writeError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, streams.ErrLimit):
 		// REST face of the MCP ResourceExhausted condition (ROADMAP §7).

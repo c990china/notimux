@@ -105,8 +105,15 @@ func (h *Handler) handleDelivery(w http.ResponseWriter, r *http.Request) {
 	cfg, err := h.opts.Store.GetIngestConfig(ctx, st.ID)
 	if err != nil {
 		// A stream provisioned but never configured cannot authenticate
-		// anything yet.
-		writeIngestError(w, http.StatusUnauthorized, "stream not configured")
+		// anything yet. Same body as a bad signature: no oracle for
+		// "secret not set" versus "signature wrong".
+		writeIngestError(w, http.StatusUnauthorized, "delivery rejected")
+		return
+	}
+	if !adapter.Ready(cfg) {
+		// Provider-minted secrets (Stripe) leave the URL live before the
+		// secret exists. The endpoint stays closed until it is armed.
+		writeIngestError(w, http.StatusUnauthorized, "delivery rejected")
 		return
 	}
 

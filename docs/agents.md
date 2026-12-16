@@ -15,7 +15,8 @@ Full run records: `docs/manual-tests/` (OpenCode 2.4.5, live) and
 2. connect the MCP server at /mcp (Bearer token)
 3. create_stream {name, source: "github"}     →  {stream_id, secret, webhook_url, instructions}
 4. paste webhook_url + secret into the provider's webhook settings
-   (stripe is reversed: it generates the secret — set_stream_secret)
+   (stripe is reversed: it generates the secret — set_stream_secret;
+    deliveries are rejected until that call)
 5. subscribe, in whichever mode your client supports:
        events/poll        stateless, resume from cursor
        events/stream      push, long-lived SSE with heartbeats

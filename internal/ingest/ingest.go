@@ -32,6 +32,14 @@ var ErrUnsupported = errors.New("ingest: unsupported for this source")
 // The message is deliberately generic: no response oracle.
 var ErrBadDelivery = errors.New("ingest: delivery rejected")
 
+// SetSecretRequest is one set_stream_secret call. Secret must be
+// non-empty unless AcceptUnauthenticated is set, and only the generic
+// adapter honors that flag. An empty Secret never means "clear".
+type SetSecretRequest struct {
+	Secret                string
+	AcceptUnauthenticated bool
+}
+
 // RotationGrace is how long a replaced credential stays valid, so
 // deliveries already in flight pass verification (ROADMAP.md §8).
 const RotationGrace = 24 * time.Hour
@@ -88,9 +96,15 @@ type Adapter interface {
 	// previous one valid for RotationGrace.
 	Rotate(ctx context.Context, cfg json.RawMessage, req ConfigureRequest) (RotateResult, error)
 	// SetSecret stores a credential the provider generates
-	// (stripe-style), or any shared token for generic streams.
-	// ErrUnsupported for sources that own their credential.
-	SetSecret(ctx context.Context, cfg json.RawMessage, secret string) (json.RawMessage, error)
+	// (stripe-style), or a replacement shared token for generic streams.
+	// An empty secret is never a clear. ErrUnsupported for sources that
+	// own their credential.
+	SetSecret(ctx context.Context, cfg json.RawMessage, req SetSecretRequest) (json.RawMessage, error)
+	// Ready reports whether sender authentication is armed. The ingest
+	// handler refuses deliveries until this is true: a URL may exist
+	// before a provider-minted secret does, but it must not accept POSTs.
+	// Decode failure is not ready.
+	Ready(cfg json.RawMessage) bool
 	// Status summarizes the stored config for display. It must never
 	// include credential material.
 	Status(cfg json.RawMessage) (map[string]any, error)
@@ -186,6 +200,9 @@ func decodeConfig[T any](cfg json.RawMessage) (T, error) {
 // verifyHexHMAC reports whether wantHex (hex) is the HMAC-SHA256 of body
 // under secret, in constant time.
 func verifyHexHMAC(secret string, body []byte, wantHex string) bool {
+	if secret == "" {
+		return false
+	}
 	want, err := hex.DecodeString(wantHex)
 	if err != nil {
 		return false
@@ -205,6 +222,9 @@ func hexHMAC(secret string, body []byte) string {
 // verifyBase64HMAC reports whether wantB64 (standard base64) is the
 // HMAC-SHA256 of body under secretBytes, in constant time.
 func verifyBase64HMAC(secretBytes []byte, body []byte, wantB64 string) bool {
+	if len(secretBytes) == 0 {
+		return false
+	}
 	want, err := base64.StdEncoding.DecodeString(wantB64)
 	if err != nil {
 		return false

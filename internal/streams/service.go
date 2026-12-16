@@ -31,6 +31,9 @@ var (
 	ErrRateLimited = errors.New("streams: too many stream mutations; slow down")
 	// ErrBadSource reports an unregistered source label.
 	ErrBadSource = errors.New("streams: unknown source")
+	// ErrInvalid reports a rejected set_stream_secret: empty secret, or
+	// a secret combined with accept_unauthenticated.
+	ErrInvalid = errors.New("streams: invalid secret update")
 )
 
 // maxNameLen bounds stream names on both faces.
@@ -235,14 +238,28 @@ func (s *Service) Get(ctx context.Context, owner core.Account, id string) (Statu
 	return status, nil
 }
 
-// SetSecret stores a provider-generated credential (stripe-style) or any
-// shared token (generic; empty clears it). Sources that own their
-// credentials reject it.
-func (s *Service) SetSecret(ctx context.Context, owner core.Account, id, secret string) error {
+// SetSecretRequest is a set_stream_secret call from either face.
+// Secret must be non-empty unless AcceptUnauthenticated is set.
+type SetSecretRequest struct {
+	Secret                string
+	AcceptUnauthenticated bool
+}
+
+// SetSecret stores a provider-generated credential (stripe-style) or a
+// replacement shared token (generic). An empty secret is an error.
+// AcceptUnauthenticated is the only disarm, and only generic honors it.
+// Sources that own their credentials reject the call.
+func (s *Service) SetSecret(ctx context.Context, owner core.Account, id string, req SetSecretRequest) error {
 	if err := s.allowMutation(owner); err != nil {
 		return err
 	}
-	if len(secret) > 512 {
+	if req.Secret == "" && !req.AcceptUnauthenticated {
+		return fmt.Errorf("%w: secret is required", ErrInvalid)
+	}
+	if req.Secret != "" && req.AcceptUnauthenticated {
+		return fmt.Errorf("%w: secret and accept_unauthenticated are mutually exclusive", ErrInvalid)
+	}
+	if len(req.Secret) > 512 {
 		return errors.New("streams: secret too long (max 512 characters)")
 	}
 	st, err := s.owned(ctx, owner, id)
@@ -257,7 +274,10 @@ func (s *Service) SetSecret(ctx context.Context, owner core.Account, id, secret 
 	if err != nil {
 		return err
 	}
-	updated, err := adapter.SetSecret(ctx, cfg, secret)
+	updated, err := adapter.SetSecret(ctx, cfg, ingest.SetSecretRequest{
+		Secret:                req.Secret,
+		AcceptUnauthenticated: req.AcceptUnauthenticated,
+	})
 	if err != nil {
 		return err
 	}

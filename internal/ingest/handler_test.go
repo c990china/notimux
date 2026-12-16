@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/typograph/notimux/internal/core/logtest"
 	"github.com/typograph/notimux/internal/store"
@@ -161,8 +162,8 @@ func TestHandlerUnknownStreamAndMissingConfig(t *testing.T) {
 	ctx := context.Background()
 	acct, _ := st.CreateAccount(ctx, "x")
 	strm, _ := st.CreateStream(ctx, acct.ID, "bare", "github")
-	if w := post(t, ts, "/hooks/"+strm.ID, nil, "{}"); w.Code != http.StatusUnauthorized {
-		t.Fatalf("unconfigured stream: status %d", w.Code)
+	if w := post(t, ts, "/hooks/"+strm.ID, nil, "{}"); w.Code != http.StatusUnauthorized || !strings.Contains(w.Body.String(), "delivery rejected") {
+		t.Fatalf("unconfigured stream: status %d body %s", w.Code, w.Body.String())
 	}
 }
 
@@ -200,6 +201,90 @@ func TestHandlerMetaPolicyNone(t *testing.T) {
 	if len(envs) != 1 || envs[0].Meta != nil {
 		t.Fatalf("meta_policy=none should record no headers: %+v", envs)
 	}
+}
+
+func TestHandlerUnarmedRejectsEmptyKey(t *testing.T) {
+	ctx := context.Background()
+	ts, st, log := testHandler(t, 1<<20)
+
+	// Stripe starts unarmed: the URL exists, the secret does not.
+	stripeID, _ := makeStream(t, st, "stripe")
+	body := `{"id":"evt_forged"}`
+	tsUnix := timeNowUnix()
+	sig := hexHMAC("", []byte(tsUnix+"."+body))
+	w := post(t, ts, "/hooks/"+stripeID, http.Header{
+		"Stripe-Signature": {"t=" + tsUnix + ",v1=" + sig},
+	}, body)
+	if w.Code != http.StatusUnauthorized || !strings.Contains(w.Body.String(), "delivery rejected") {
+		t.Fatalf("unarmed stripe: status %d body %s", w.Code, w.Body.String())
+	}
+	if envs, _ := log.Read(ctx, stripeID, 0, 10); len(envs) != 0 {
+		t.Fatalf("unarmed stripe stored %d envelopes", len(envs))
+	}
+
+	// The gate is not Stripe-shaped: a blank secret on a source that
+	// normally mints one is also closed.
+	githubID, _ := makeStream(t, st, "github")
+	if err := st.SetIngestConfig(ctx, githubID, []byte(`{"secret":""}`)); err != nil {
+		t.Fatalf("blank github config: %v", err)
+	}
+	w = post(t, ts, "/hooks/"+githubID, http.Header{
+		"X-Hub-Signature-256": {"sha256=" + hexHMAC("", []byte(body))},
+		"X-Github-Delivery":   {"guid-blank"},
+	}, body)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("blank github secret: status %d body %s", w.Code, w.Body.String())
+	}
+	if envs, _ := log.Read(ctx, githubID, 0, 10); len(envs) != 0 {
+		t.Fatalf("blank github secret stored %d envelopes", len(envs))
+	}
+
+	// After the secret is stored, an empty-key signature still fails and
+	// a real one is accepted.
+	armed, err := (StripeAdapter{}).SetSecret(ctx, []byte(`{}`), SetSecretRequest{Secret: "whsec_real"})
+	if err != nil {
+		t.Fatalf("arm stripe: %v", err)
+	}
+	if err := st.SetIngestConfig(ctx, stripeID, armed); err != nil {
+		t.Fatalf("store armed config: %v", err)
+	}
+	w = post(t, ts, "/hooks/"+stripeID, http.Header{
+		"Stripe-Signature": {"t=" + tsUnix + ",v1=" + sig},
+	}, body)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("empty key after arm: status %d", w.Code)
+	}
+	realSig := hexHMAC("whsec_real", []byte(tsUnix+"."+body))
+	w = post(t, ts, "/hooks/"+stripeID, http.Header{
+		"Stripe-Signature": {"t=" + tsUnix + ",v1=" + realSig},
+	}, body)
+	if w.Code != http.StatusOK {
+		t.Fatalf("armed stripe: status %d body %s", w.Code, w.Body.String())
+	}
+
+	// Generic is closed until an explicit opt-in. An empty secret does
+	// not open it.
+	genericID, genericCfg := makeStream(t, st, "generic")
+	if w := post(t, ts, "/hooks/"+genericID, nil, body); w.Code != http.StatusUnauthorized {
+		t.Fatalf("generic without token: status %d", w.Code)
+	}
+	if _, err := (GenericAdapter{}).SetSecret(ctx, genericCfg, SetSecretRequest{}); err == nil {
+		t.Fatal("empty generic secret should be rejected")
+	}
+	opened, err := (GenericAdapter{}).SetSecret(ctx, genericCfg, SetSecretRequest{AcceptUnauthenticated: true})
+	if err != nil {
+		t.Fatalf("opt in: %v", err)
+	}
+	if err := st.SetIngestConfig(ctx, genericID, opened); err != nil {
+		t.Fatalf("store opt-in: %v", err)
+	}
+	if w := post(t, ts, "/hooks/"+genericID, nil, body); w.Code != http.StatusOK {
+		t.Fatalf("opted-in generic: status %d body %s", w.Code, w.Body.String())
+	}
+}
+
+func timeNowUnix() string {
+	return strconvItoa(time.Now().Unix())
 }
 
 func githubSecret(t *testing.T, st *store.Store, streamID string) string {

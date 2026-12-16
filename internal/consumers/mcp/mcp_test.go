@@ -239,6 +239,53 @@ func TestMCPToolsOverHTTP(t *testing.T) {
 	}
 }
 
+func TestSetStreamSecretArmingOverMCP(t *testing.T) {
+	ctx := context.Background()
+	ts, st, log, _ := newTestStack(t, Options{})
+	cs, _ := registerAndConnect(ctx, t, ts, st, "generic-bot")
+
+	created := callTool(t, cs, "create_stream", map[string]any{"name": "catch-all", "source": "generic"})
+	streamID, _ := created["stream_id"].(string)
+	if streamID == "" || created["secret"] == "" {
+		t.Fatalf("create_stream: %v", created)
+	}
+
+	// An omitted secret is an error and does not disarm the stream.
+	if res, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "set_stream_secret",
+		Arguments: map[string]any{"stream_id": streamID},
+	}); err != nil || !res.IsError {
+		t.Fatalf("omitted secret should fail: err=%v res=%+v", err, res)
+	}
+	if blob, _ := json.Marshal(callTool(t, cs, "get_stream", map[string]any{"stream_id": streamID})); !strings.Contains(string(blob), `"token_required":true`) {
+		t.Fatalf("omitted secret disarmed the stream: %s", blob)
+	}
+
+	// The flag has to cross the tool boundary. A forgotten copy in the
+	// handler would leave this POST rejected.
+	callTool(t, cs, "set_stream_secret", map[string]any{
+		"stream_id":              streamID,
+		"accept_unauthenticated": true,
+	})
+	blob, _ := json.Marshal(callTool(t, cs, "get_stream", map[string]any{"stream_id": streamID}))
+	if !strings.Contains(string(blob), `"unauthenticated":true`) || !strings.Contains(string(blob), `"token_required":false`) {
+		t.Fatalf("opt-in did not land: %s", blob)
+	}
+
+	hooks := ingest.NewHandler(ingest.HandlerOptions{
+		Store:        st,
+		Log:          log,
+		Registry:     ingest.NewRegistry(ingest.GenericAdapter{}),
+		MaxBodyBytes: 1 << 20,
+	})
+	r := httptest.NewRequest(http.MethodPost, "/hooks/"+streamID, strings.NewReader(`{"ok":true}`))
+	w := httptest.NewRecorder()
+	hooks.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("unauthenticated POST after opt-in: status %d body %s", w.Code, w.Body.String())
+	}
+}
+
 func TestPrincipalPaths(t *testing.T) {
 	// Every principal path is fail-closed: the context the middleware
 	// injects, the Extra.Header fallback, and neither. (External review of

@@ -134,7 +134,9 @@ func TestForeignStreamsIndistinguishable(t *testing.T) {
 		call func() error
 	}{
 		{"get", func() error { _, err := svc.Get(ctx, bob, created.Stream.ID); return err }},
-		{"set secret", func() error { return svc.SetSecret(ctx, bob, created.Stream.ID, "x") }},
+		{"set secret", func() error {
+			return svc.SetSecret(ctx, bob, created.Stream.ID, SetSecretRequest{Secret: "x"})
+		}},
 		{"rotate", func() error { _, err := svc.Rotate(ctx, bob, created.Stream.ID); return err }},
 		{"delete", func() error { return svc.Delete(ctx, bob, created.Stream.ID) }},
 	} {
@@ -217,7 +219,7 @@ func TestStripeSetSecretFlow(t *testing.T) {
 	if created.Secret != "" {
 		t.Fatal("stripe create shows no secret — Stripe generates it")
 	}
-	if err := svc.SetSecret(ctx, owner, created.Stream.ID, "whsec_stripe_generated"); err != nil {
+	if err := svc.SetSecret(ctx, owner, created.Stream.ID, SetSecretRequest{Secret: "whsec_stripe_generated"}); err != nil {
 		t.Fatalf("set secret: %v", err)
 	}
 	// Rotate is unsupported for stripe.
@@ -229,7 +231,17 @@ func TestStripeSetSecretFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create github: %v", err)
 	}
-	if err := svc.SetSecret(ctx, owner, gh.Stream.ID, "x"); !errors.Is(err, ingest.ErrUnsupported) {
+	if err := svc.SetSecret(ctx, owner, gh.Stream.ID, SetSecretRequest{Secret: "x"}); !errors.Is(err, ingest.ErrUnsupported) {
 		t.Fatalf("github set secret: want ErrUnsupported, got %v", err)
+	}
+	gen, err := svc.Create(ctx, owner, "catch-all", "generic")
+	if err != nil {
+		t.Fatalf("create generic: %v", err)
+	}
+	if err := svc.SetSecret(ctx, owner, gen.Stream.ID, SetSecretRequest{}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("empty generic secret: want ErrInvalid, got %v", err)
+	}
+	if err := svc.SetSecret(ctx, owner, gen.Stream.ID, SetSecretRequest{Secret: "tok", AcceptUnauthenticated: true}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("secret and flag together: want ErrInvalid, got %v", err)
 	}
 }

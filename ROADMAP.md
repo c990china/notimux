@@ -358,7 +358,7 @@ There are exactly **three credential domains**, one per layer:
  stripe:    provider's signing       (hashed at rest,            client-supplied whsec_
             secret                      constant-time compare)     per subscription
  swh:       whsec_                   registration + invite       RSS (v0.1): the stream
- generic:   optional shared token    stream ownership             ID is the feed
+ generic:   shared token, required    stream ownership             ID is the feed
  email-in:  SPF/DKIM + allowlists                                credential — /feeds/{id}.rss
  (later)    + rate/size limits (TBD)                               phone app (later):
                                                                        device tokens
@@ -454,14 +454,18 @@ The v1 webhook adapters:
 | `github` | HMAC-SHA256 over raw body (`X-Hub-Signature-256`) | we generate at `create_stream` |
 | `stripe` | `Stripe-Signature` (`t=…,v1=…`), tolerance window | provider generates; `set_stream_secret` |
 | `swh` | Standard Webhooks `v1,` HMAC over `id.timestamp.body` | we generate |
-| `generic` | optional shared token (header or query) | we generate; may be absent |
+| `generic` | shared token (header or query); required unless `accept_unauthenticated` | we generate |
 
 Inbound rules common to all adapters (core-provided, outside adapters):
 raw-body size cap (default 1 MiB, configurable), per-IP and per-stream rate
 limits, fast 2xx after durable append, dedup enforced by the Log (§2 rule 4).
-`generic` streams verify with an optional shared token supplied as
-`Authorization: Bearer <token>` or `?token=`; a missing or mismatched token
-when one is configured → `401`. No signature scheme is attempted.
+`generic` streams verify with a shared token supplied as
+`Authorization: Bearer <token>` or `?token=`. The token is required
+unless the owner has set `accept_unauthenticated`; a missing or
+mismatched token otherwise → `401`. An empty `set_stream_secret` is an
+error, not a clear. No signature scheme is attempted. A stream whose
+sender authentication is not yet armed (Stripe, until
+`set_stream_secret`) rejects every delivery the same way.
 
 **Future adapters own their own threat models.** Inbound email has no
 pre-shared secret on open SMTP: the email-in adapter's anti-spam/DoS design

@@ -122,6 +122,21 @@ func stripeDelivery(t *testing.T, secret string, body []byte, age time.Duration)
 	return cfg, d
 }
 
+func TestEmptyKeyDoesNotVerify(t *testing.T) {
+	body := []byte(`{"id":"evt_x"}`)
+	if verifyHexHMAC("", body, hexHMAC("", body)) {
+		t.Fatal("empty hex key must not verify")
+	}
+	if verifyBase64HMAC(nil, body, "") {
+		t.Fatal("empty base64 key must not verify")
+	}
+	ctx := context.Background()
+	cfg, d := stripeDelivery(t, "", body, 0)
+	if err := (StripeAdapter{}).Verify(ctx, cfg, d); err == nil {
+		t.Fatal("Verify must reject an empty-key stripe signature")
+	}
+}
+
 func TestStripeVerify(t *testing.T) {
 	ctx := context.Background()
 	body := []byte(`{"id":"evt_123","type":"payment_intent.succeeded"}`)
@@ -168,7 +183,7 @@ func TestStripeVerifyPrevSecretGrace(t *testing.T) {
 
 	// SetSecret preserves the previous secret for the grace window.
 	empty, _ := json.Marshal(stripeConfig{Secret: oldSecret})
-	updated, err := (StripeAdapter{}).SetSecret(ctx, empty, newSecret)
+	updated, err := (StripeAdapter{}).SetSecret(ctx, empty, SetSecretRequest{Secret: newSecret})
 	if err != nil {
 		t.Fatalf("set secret: %v", err)
 	}
@@ -280,10 +295,15 @@ func TestGenericVerify(t *testing.T) {
 		t.Fatal("uncredentialed delivery accepted against a configured token")
 	}
 
-	// A cleared token accepts anything — the owner's documented choice.
-	open, _ := json.Marshal(genericConfig{})
+	// A blank token with no opt-in is rejected. Unauthenticated
+	// deliveries require the explicit flag.
+	blank, _ := json.Marshal(genericConfig{})
+	if err := (GenericAdapter{}).Verify(ctx, blank, Delivery{Body: body}); err == nil {
+		t.Fatal("blank generic config should reject")
+	}
+	open, _ := json.Marshal(genericConfig{Unauthenticated: true})
 	if err := (GenericAdapter{}).Verify(ctx, open, Delivery{Body: body}); err != nil {
-		t.Fatalf("cleared token should accept: %v", err)
+		t.Fatalf("explicit unauthenticated opt-in should accept: %v", err)
 	}
 
 	// Generic asserts no identity.

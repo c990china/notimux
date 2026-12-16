@@ -296,8 +296,9 @@ func (s *Server) addGetStream() {
 }
 
 type setStreamSecretIn struct {
-	StreamID string `json:"stream_id" jsonschema:"ID of your stream"`
-	Secret   string `json:"secret"   jsonschema:"the provider-generated signing secret (stripe), or a shared token (generic); empty clears a generic token"`
+	StreamID              string `json:"stream_id" jsonschema:"ID of your stream"`
+	Secret                string `json:"secret,omitempty" jsonschema:"the provider-generated signing secret (stripe), or a replacement shared token (generic). Required unless accept_unauthenticated is true."`
+	AcceptUnauthenticated bool   `json:"accept_unauthenticated,omitempty" jsonschema:"generic streams only: accept deliveries with no token. The URL is then the only credential. Do not set this together with secret."`
 }
 
 type setStreamSecretOut struct {
@@ -307,13 +308,16 @@ type setStreamSecretOut struct {
 func (s *Server) addSetStreamSecret() {
 	mcp.AddTool(s.sdk, &mcp.Tool{
 		Name:        "set_stream_secret",
-		Description: "Store a secret the provider generated (stripe signing secret), or set the shared token of a generic stream. An empty secret clears a generic stream's token.",
+		Description: "Store a secret the provider generated (stripe signing secret), or replace the shared token of a generic stream. An empty secret is an error. For a generic stream only, accept_unauthenticated true (with no secret) accepts deliveries that carry no token; the URL is then the only credential.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in setStreamSecretIn) (*mcp.CallToolResult, setStreamSecretOut, error) {
 		owner, err := s.principal(ctx, req.Extra)
 		if err != nil {
 			return nil, setStreamSecretOut{}, err
 		}
-		if err := s.opts.Streams.SetSecret(ctx, owner, in.StreamID, in.Secret); err != nil {
+		if err := s.opts.Streams.SetSecret(ctx, owner, in.StreamID, streams.SetSecretRequest{
+			Secret:                in.Secret,
+			AcceptUnauthenticated: in.AcceptUnauthenticated,
+		}); err != nil {
 			return nil, setStreamSecretOut{}, toolError(err)
 		}
 		return nil, setStreamSecretOut{Status: "updated"}, nil
@@ -386,7 +390,7 @@ func toolError(err error) error {
 	switch {
 	case errors.Is(err, streams.ErrNotFound):
 		return errors.New("no such stream")
-	case errors.Is(err, streams.ErrBadSource):
+	case errors.Is(err, streams.ErrBadSource), errors.Is(err, streams.ErrInvalid):
 		return err
 	case errors.Is(err, streams.ErrLimit):
 		return err

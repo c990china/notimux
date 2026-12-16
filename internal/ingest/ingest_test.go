@@ -71,7 +71,7 @@ func TestGitHubConfigureAndRotate(t *testing.T) {
 		t.Fatal("previous secret should be kept with an expiry")
 	}
 
-	if _, err := a.SetSecret(ctx, r1.IngestConfig, "x"); err == nil {
+	if _, err := a.SetSecret(ctx, r1.IngestConfig, SetSecretRequest{Secret: "x"}); err == nil {
 		t.Fatal("github SetSecret should be unsupported")
 	}
 }
@@ -95,7 +95,7 @@ func TestStripeFlow(t *testing.T) {
 	}
 
 	// SetSecret stores; Status reflects it.
-	updated, err := a.SetSecret(ctx, r1.IngestConfig, "whsec_stripe_123")
+	updated, err := a.SetSecret(ctx, r1.IngestConfig, SetSecretRequest{Secret: "whsec_stripe_123"})
 	if err != nil {
 		t.Fatalf("set secret: %v", err)
 	}
@@ -107,8 +107,17 @@ func TestStripeFlow(t *testing.T) {
 	if _, err := a.Rotate(ctx, updated, req); err == nil {
 		t.Fatal("stripe rotate should be unsupported")
 	}
-	if _, err := a.SetSecret(ctx, r1.IngestConfig, ""); err == nil {
+	if _, err := a.SetSecret(ctx, r1.IngestConfig, SetSecretRequest{}); err == nil {
 		t.Fatal("empty stripe secret should be rejected")
+	}
+	if _, err := a.SetSecret(ctx, r1.IngestConfig, SetSecretRequest{AcceptUnauthenticated: true}); err == nil {
+		t.Fatal("stripe should reject accept_unauthenticated")
+	}
+	if (StripeAdapter{}).Ready(r1.IngestConfig) {
+		t.Fatal("fresh stripe stream must not be armed")
+	}
+	if !(StripeAdapter{}).Ready(updated) {
+		t.Fatal("stripe stream must be armed after set_stream_secret")
 	}
 }
 
@@ -126,14 +135,44 @@ func TestGenericTokenLifecycle(t *testing.T) {
 		t.Fatalf("status = %v, %v", st, err)
 	}
 
-	// An empty secret clears the token: unauthenticated deliveries.
-	cleared, err := a.SetSecret(ctx, r1.IngestConfig, "")
+	if a.Ready(r1.IngestConfig) != true {
+		t.Fatal("fresh generic stream must be armed")
+	}
+	if _, err := a.SetSecret(ctx, r1.IngestConfig, SetSecretRequest{}); err == nil {
+		t.Fatal("empty generic secret should be rejected")
+	}
+	if _, err := a.SetSecret(ctx, r1.IngestConfig, SetSecretRequest{Secret: "tok", AcceptUnauthenticated: true}); err == nil {
+		t.Fatal("secret and accept_unauthenticated together should be rejected")
+	}
+
+	// Unauthenticated deliveries are an explicit opt-in, not an empty secret.
+	cleared, err := a.SetSecret(ctx, r1.IngestConfig, SetSecretRequest{AcceptUnauthenticated: true})
 	if err != nil {
-		t.Fatalf("clear token: %v", err)
+		t.Fatalf("opt in: %v", err)
 	}
 	st, err = a.Status(cleared)
-	if err != nil || st["token_required"] != false {
-		t.Fatalf("status after clear = %v, %v", st, err)
+	if err != nil || st["token_required"] != false || st["unauthenticated"] != true {
+		t.Fatalf("status after opt-in = %v, %v", st, err)
+	}
+	if !a.Ready(cleared) {
+		t.Fatal("explicit unauthenticated stream must be armed")
+	}
+	blank, _ := json.Marshal(genericConfig{})
+	if a.Ready(blank) {
+		t.Fatal("blank generic config must not be armed")
+	}
+
+	// Rotating an opted-in stream installs a token and clears the flag.
+	rotated, err := a.Rotate(ctx, cleared, req)
+	if err != nil {
+		t.Fatalf("rotate opted-in: %v", err)
+	}
+	st, err = a.Status(rotated.IngestConfig)
+	if err != nil || st["token_required"] != true || st["unauthenticated"] != false {
+		t.Fatalf("status after rotate = %v, %v", st, err)
+	}
+	if err := a.Verify(ctx, rotated.IngestConfig, Delivery{Body: []byte("x")}); err == nil {
+		t.Fatal("rotated stream should require the new token")
 	}
 }
 

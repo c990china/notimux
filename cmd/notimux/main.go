@@ -28,6 +28,7 @@ import (
 	"github.com/typograph/notimux/internal/consumers/rss"
 	"github.com/typograph/notimux/internal/ingest"
 	"github.com/typograph/notimux/internal/lifecycle"
+	"github.com/typograph/notimux/internal/peer"
 	"github.com/typograph/notimux/internal/store"
 	"github.com/typograph/notimux/internal/streams"
 )
@@ -98,6 +99,7 @@ func serve(args []string) error {
 	feeds := fs.Bool("feeds", cfg.FeedsEnabled, "serve per-stream RSS feeds at /feeds/{id}.rss (default on)")
 	maxPushStreams := fs.Int64("max-push-streams", cfg.MaxPushStreams, "concurrent events/stream cap per principal — a runaway guard far above honest use (default 64, minimum 3)")
 	conformance := fs.Bool("conformance-controls", cfg.ConformanceControls, "register events_conformance_* fixture tools (conformance instances only, never production)")
+	trustedProxies := fs.String("trusted-proxies", cfg.TrustedProxiesRaw, "comma-separated CIDRs or IPs of reverse proxies allowed to set X-Forwarded-For; empty ignores the header")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -113,6 +115,14 @@ func serve(args []string) error {
 	cfg.FeedsEnabled = *feeds
 	cfg.MaxPushStreams = *maxPushStreams
 	cfg.ConformanceControls = *conformance
+	if *trustedProxies != cfg.TrustedProxiesRaw {
+		parsed, err := peer.ParseList(*trustedProxies)
+		if err != nil {
+			return fmt.Errorf("--trusted-proxies: %w", err)
+		}
+		cfg.TrustedProxiesRaw = *trustedProxies
+		cfg.TrustedProxies = parsed
+	}
 	if cfg.MaxPushStreams < 3 {
 		return fmt.Errorf("--max-push-streams must be at least 3 (the spec requires three concurrent streams on one type to stay open)")
 	}
@@ -191,12 +201,14 @@ func serve(args []string) error {
 	// The inbound webhook endpoint (M3): verify → mint → durable append →
 	// fast ack (ROADMAP.md §8).
 	hooks := ingest.NewHandler(ingest.HandlerOptions{
-		Store:        st,
-		Log:          b,
-		Registry:     registry,
-		MaxBodyBytes: cfg.MaxBodyBytes,
-		Logger:       log,
+		Store:          st,
+		Log:            b,
+		Registry:       registry,
+		MaxBodyBytes:   cfg.MaxBodyBytes,
+		Logger:         log,
+		TrustedProxies: cfg.TrustedProxies,
 	})
+	log.Info("client IP", "trusted_proxies", len(cfg.TrustedProxies))
 
 	// The Events extension is live in all three modes: poll (M4), push
 	// (M5), and webhook-out (M6) — the bus IS the delivery queue

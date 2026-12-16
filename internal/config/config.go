@@ -5,10 +5,13 @@ package config
 
 import (
 	"fmt"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/typograph/notimux/internal/peer"
 )
 
 // Config is the notimux runtime configuration.
@@ -81,6 +84,12 @@ type Config struct {
 	// belt-and-suspenders: even a leaked invite code cannot mint
 	// unbounded accounts.
 	MaxAccounts int64
+
+	// TrustedProxiesRaw is the comma-separated list as configured.
+	// TrustedProxies is that list parsed. Empty means X-Forwarded-For
+	// is ignored and the limiter sees the TCP peer.
+	TrustedProxiesRaw string
+	TrustedProxies    []netip.Prefix
 }
 
 // FromEnv loads configuration from NOTIMUX_* environment variables,
@@ -125,6 +134,11 @@ func FromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	trustedRaw := env("TRUSTED_PROXIES", "")
+	trusted, err := peer.ParseList(trustedRaw)
+	if err != nil {
+		return Config{}, fmt.Errorf("config: NOTIMUX_TRUSTED_PROXIES: %w", err)
+	}
 
 	c := Config{
 		Addr:                env("ADDR", ":8080"),
@@ -144,6 +158,8 @@ func FromEnv() (Config, error) {
 		MaxPushStreams:      maxPushStreams,
 		ConformanceControls: conformanceControls,
 		MaxAccounts:         maxAccounts,
+		TrustedProxiesRaw:   trustedRaw,
+		TrustedProxies:      trusted,
 	}
 
 	if maxBodyBytes <= 0 {

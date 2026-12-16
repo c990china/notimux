@@ -9,6 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/time/rate"
+
+	"github.com/typograph/notimux/internal/peer"
+
 	"github.com/typograph/notimux/internal/core/logtest"
 	"github.com/typograph/notimux/internal/store"
 )
@@ -281,6 +285,131 @@ func TestHandlerUnarmedRejectsEmptyKey(t *testing.T) {
 	if w := post(t, ts, "/hooks/"+genericID, nil, body); w.Code != http.StatusOK {
 		t.Fatalf("opted-in generic: status %d body %s", w.Code, w.Body.String())
 	}
+}
+
+func TestIngestClientIPLimit(t *testing.T) {
+	h := NewHandler(HandlerOptions{
+		Store:        discardStore(t),
+		Log:          logtest.NewMem(),
+		Registry:     NewRegistry(GitHubAdapter{}),
+		MaxBodyBytes: 1 << 20,
+	})
+	h.ips = newKeyLimiters(0, 1)
+
+	// Untrusted peer: a spoofed header does not mint a new bucket.
+	first := hookReq("192.0.2.10:9", "203.0.113.1")
+	if w := serve(h, first); w.Code == http.StatusTooManyRequests {
+		t.Fatal("first request should pass the IP bucket")
+	}
+	second := hookReq("192.0.2.10:9", "203.0.113.2")
+	if w := serve(h, second); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("spoofed XFF reset the bucket: status %d", w.Code)
+	}
+	if _, ok := h.ips.m["203.0.113.1"]; ok {
+		t.Fatal("untrusted XFF became a limiter key")
+	}
+
+	// Trusted peer, two headers: the proxy-appended value is the key,
+	// not the client-supplied first header.
+	h.ips = newKeyLimiters(0, 1)
+	trusted, err := peer.ParseList("10.1.1.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.trusted = trusted
+	r := hookReq("10.1.1.1:9", "")
+	r.Header.Add("X-Forwarded-For", "1.1.1.1")
+	r.Header.Add("X-Forwarded-For", "203.0.113.5")
+	serve(h, r)
+	if _, ok := h.ips.m["203.0.113.5"]; !ok {
+		t.Fatalf("keys = %v, want the appended address", keysOf(h.ips.m))
+	}
+	if _, ok := h.ips.m["1.1.1.1"]; ok {
+		t.Fatal("leftmost spoof became a limiter key")
+	}
+	again := hookReq("10.1.1.1:9", "")
+	again.Header.Add("X-Forwarded-For", "9.9.9.9")
+	again.Header.Add("X-Forwarded-For", "203.0.113.5")
+	if w := serve(h, again); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("rightmost change of the spoof should not reset the bucket: %d", w.Code)
+	}
+}
+
+func TestIngestUnknownIDDoesNotGrowStreamMap(t *testing.T) {
+	h := NewHandler(HandlerOptions{
+		Store:        discardStore(t),
+		Log:          logtest.NewMem(),
+		Registry:     NewRegistry(GitHubAdapter{}),
+		MaxBodyBytes: 1 << 20,
+	})
+	h.ips = newKeyLimiters(0, 2)
+	w := serve(h, hookReq("192.0.2.8:9", ""))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("unknown stream: %d", w.Code)
+	}
+	if len(h.streams.m) != 0 {
+		t.Fatalf("unknown id created %d stream-limiter keys", len(h.streams.m))
+	}
+	if len(h.ips.m) != 1 {
+		t.Fatalf("IP keys = %d, want 1", len(h.ips.m))
+	}
+}
+
+func TestKeyLimiterCap(t *testing.T) {
+	l := newKeyLimiters(rate.Inf, 1)
+	l.max = 1
+	if !l.Allow("old") {
+		t.Fatal("first key")
+	}
+	if l.Allow("new") {
+		t.Fatal("new key at cap should be refused")
+	}
+	if !l.Allow("old") {
+		t.Fatal("existing key should still pass")
+	}
+	l.last["old"] = time.Now().Add(-2 * staleKeyAfter)
+	if !l.Allow("fresh") {
+		t.Fatal("idle entry should be pruned to make room")
+	}
+	if _, ok := l.m["old"]; ok {
+		t.Fatal("idle entry was not pruned")
+	}
+}
+
+func discardStore(t *testing.T) *store.Store {
+	t.Helper()
+	st, err := store.OpenSQLite(context.Background(), t.TempDir()+"/hooks.db")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(context.Background()); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	return st
+}
+
+func hookReq(remote, xff string) *http.Request {
+	r := httptest.NewRequest(http.MethodPost, "/hooks/strm_missing", strings.NewReader("{}"))
+	r.RemoteAddr = remote
+	if xff != "" {
+		r.Header.Set("X-Forwarded-For", xff)
+	}
+	return r
+}
+
+func serve(h *Handler, r *http.Request) *httptest.ResponseRecorder {
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+func keysOf(m map[string]*rate.Limiter) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
 }
 
 func timeNowUnix() string {

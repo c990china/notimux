@@ -9,16 +9,16 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
+	"net/netip"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/time/rate"
 
 	"github.com/typograph/notimux/internal/core"
+	"github.com/typograph/notimux/internal/peer"
 	"github.com/typograph/notimux/internal/store"
 )
 
@@ -45,6 +45,9 @@ type HandlerOptions struct {
 	// MaxBodyBytes caps inbound bodies (413 beyond).
 	MaxBodyBytes int64
 	Logger       *slog.Logger
+	// TrustedProxies are the reverse proxies allowed to set
+	// X-Forwarded-For. Empty means the header is ignored.
+	TrustedProxies []netip.Prefix
 }
 
 // Handler serves POST /hooks/{stream_id}.
@@ -52,6 +55,7 @@ type Handler struct {
 	opts    HandlerOptions
 	ips     *keyLimiters
 	streams *keyLimiters
+	trusted []netip.Prefix
 	mux     *http.ServeMux
 }
 
@@ -64,6 +68,7 @@ func NewHandler(opts HandlerOptions) *Handler {
 		opts:    opts,
 		ips:     newKeyLimiters(ipRate, ipBurst),
 		streams: newKeyLimiters(streamRate, streamBurst),
+		trusted: opts.TrustedProxies,
 	}
 	h.mux = http.NewServeMux()
 	h.mux.HandleFunc("POST /hooks/{id}", h.handleDelivery)
@@ -78,6 +83,13 @@ func (h *Handler) handleDelivery(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	streamID := r.PathValue("id")
 
+	// The IP bucket is consumed before the stream lookup, including for
+	// unknown IDs. Those must not create stream-limiter keys.
+	if !h.ips.Allow(peer.ClientIP(r, h.trusted)) {
+		writeIngestError(w, http.StatusTooManyRequests, "rate limit exceeded")
+		return
+	}
+
 	st, err := h.opts.Store.GetStream(ctx, streamID)
 	if err != nil {
 		// Unknown — or deleted — streams read identically.
@@ -91,7 +103,7 @@ func (h *Handler) handleDelivery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !h.ips.Allow(clientIP(r)) || !h.streams.Allow(streamID) {
+	if !h.streams.Allow(streamID) {
 		writeIngestError(w, http.StatusTooManyRequests, "rate limit exceeded")
 		return
 	}
@@ -189,13 +201,13 @@ type keyLimiters struct {
 	last  map[string]time.Time
 	rl    rate.Limit
 	burst int
+	// max, when set, overrides the production key cap. Tests use it.
+	max int
 }
 
 func newKeyLimiters(rl rate.Limit, burst int) *keyLimiters {
 	return &keyLimiters{m: make(map[string]*rate.Limiter), last: make(map[string]time.Time), rl: rl, burst: burst}
 }
-
-const maxTrackedKeys = 100_000
 
 // staleKeyAfter is when an idle limiter becomes prunable. Old entries
 // (a source IP that stopped sending, a stream that went quiet) are
@@ -211,7 +223,7 @@ func (l *keyLimiters) Allow(key string) bool {
 	// 100k requests from distinct sources would wipe every honest
 	// stream's limit in one shot. This sweep only forgets entries idle
 	// long enough for their buckets to have fully refilled anyway.
-	if len(l.m) >= maxTrackedKeys/2 {
+	if len(l.m) >= l.maxKeys()/2 {
 		for k := range l.m {
 			if time.Since(l.last[k]) > staleKeyAfter {
 				delete(l.m, k)
@@ -222,11 +234,33 @@ func (l *keyLimiters) Allow(key string) bool {
 
 	lim, ok := l.m[key]
 	if !ok {
+		if len(l.m) >= l.maxKeys() {
+			l.pruneIdle()
+		}
+		if len(l.m) >= l.maxKeys() {
+			return false
+		}
 		lim = rate.NewLimiter(l.rl, l.burst)
 		l.m[key] = lim
 	}
 	l.last[key] = time.Now()
 	return lim.Allow()
+}
+
+func (l *keyLimiters) maxKeys() int {
+	if l.max > 0 {
+		return l.max
+	}
+	return peer.MaxLimiterKeys
+}
+
+func (l *keyLimiters) pruneIdle() {
+	for k := range l.m {
+		if time.Since(l.last[k]) > staleKeyAfter {
+			delete(l.m, k)
+			delete(l.last, k)
+		}
+	}
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -237,23 +271,4 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 
 func writeIngestError(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]string{"error": msg})
-}
-
-// clientIP extracts the originating address; X-Forwarded-For is trusted
-// when present (set it in your reverse proxy; direct clients cannot).
-func clientIP(r *http.Request) string {
-	if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
-		first := strings.TrimSpace(strings.SplitN(fwd, ",", 2)[0])
-		if first != "" {
-			if host, _, err := net.SplitHostPort(first); err == nil {
-				return host
-			}
-			return first
-		}
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
 }

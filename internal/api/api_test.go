@@ -132,6 +132,42 @@ func TestRegisterValidation(t *testing.T) {
 	}
 }
 
+func TestRegisterIgnoresSpoofedForwardedFor(t *testing.T) {
+	h := newTestServer(t, "")
+	for i := 0; i < 3; i++ {
+		r := httptest.NewRequest(http.MethodPost, "/v1/agents", strings.NewReader(`{"name":"bot"}`))
+		r.RemoteAddr = "192.0.2.10:9"
+		r.Header.Set("X-Forwarded-For", "203.0.113."+string(rune('1'+i)))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusCreated {
+			t.Fatalf("register %d: status %d body %s", i, w.Code, w.Body.String())
+		}
+	}
+	r := httptest.NewRequest(http.MethodPost, "/v1/agents", strings.NewReader(`{"name":"bot"}`))
+	r.RemoteAddr = "192.0.2.10:9"
+	r.Header.Set("X-Forwarded-For", "198.51.100.9")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("spoofed XFF should not reset registration: status %d", w.Code)
+	}
+}
+
+func TestRegistrationLimiterCap(t *testing.T) {
+	l := newIPLimiters()
+	l.max = 1
+	if !l.Allow("old") {
+		t.Fatal("first key")
+	}
+	if l.Allow("new") {
+		t.Fatal("new key at cap should be refused")
+	}
+	if !l.Allow("old") {
+		t.Fatal("existing key should still pass")
+	}
+}
+
 func TestRegisterRateLimit(t *testing.T) {
 	h := newTestServer(t, "")
 	for i := 0; i < 3; i++ {

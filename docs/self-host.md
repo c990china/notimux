@@ -39,6 +39,7 @@ steps over REST (`POST /v1/agents`, `POST /v1/streams`).
 | `NOTIMUX_MAX_PUSH_STREAMS` | — | 64 | concurrent push streams per account per event type — a runaway guard, not a quota (floor 3) |
 | `NOTIMUX_FEEDS_ENABLED` | `--feeds` | on | per-stream RSS feeds; false removes the surface entirely |
 | `NOTIMUX_CONFORMANCE_CONTROLS` | `--conformance-controls` | off | fixture tools for the SEP-3415 conformance suite; test instances only |
+| `NOTIMUX_TRUSTED_PROXIES` | `--trusted-proxies` | empty | CIDRs or IPs of reverse proxies allowed to set `X-Forwarded-For`. Empty ignores the header; the limiter then sees the TCP peer |
 
 ## TLS
 
@@ -113,7 +114,14 @@ internet:
 1. **Set a strong, unique `NOTIMUX_INVITE_CODE`** — this is the real
    gate. Rotate it if it leaks. The per-IP registration limit
    (0.2 req/s, burst 3) is process-local; don't rely on it as the
-   primary defense.
+   primary defense. A client-supplied `X-Forwarded-For` is ignored
+   unless the immediate peer is in `NOTIMUX_TRUSTED_PROXIES`. Without
+   that, every client behind the proxy shares the proxy's bucket
+   (three signups lock registration for everyone). The trusted
+   address is the one notimux sees, often a Docker bridge gateway
+   (`172.17.0.1`), not `127.0.0.1`. The list is those proxies, not
+   the world. notimux reads `X-Forwarded-For` only — a proxy that
+   sets only `X-Real-IP` still looks like one shared bucket.
 2. **Set `NOTIMUX_MAX_ACCOUNTS`** (e.g. 20 for a friends group) as a
    global ceiling — belt-and-suspenders so even a leaked invite code
    can't mint unbounded accounts. Store-enforced, not rate-limited.

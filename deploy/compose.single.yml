@@ -23,4 +23,8 @@ services:
       # Optional surfaces (defaults shown):
       # NOTIMUX_FEEDS_ENABLED: "true"
       # NOTIMUX_MAX_PUSH_STREAMS: "64"
+      # Peer address of the reverse proxy, if you want per-client
+      # limits instead of one shared bucket. Not 127.0.0.1 inside
+      # Docker — the bridge gateway, or the compose-network subnet.
+      # NOTIMUX_TRUSTED_PROXIES: 172.17.0.0/16
     restart: unless-stopped

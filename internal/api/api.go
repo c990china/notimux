@@ -9,8 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +20,7 @@ import (
 	"github.com/typograph/notimux/internal/auth"
 	"github.com/typograph/notimux/internal/config"
 	"github.com/typograph/notimux/internal/core"
+	"github.com/typograph/notimux/internal/peer"
 	"github.com/typograph/notimux/internal/store"
 	"github.com/typograph/notimux/internal/streams"
 )
@@ -34,11 +35,12 @@ type Server struct {
 	streams *streams.Service
 	log     *slog.Logger
 	ips     *ipLimiters
+	trusted []netip.Prefix
 }
 
 // New creates a Server.
 func New(cfg config.Config, st *store.Store, svc *streams.Service, log *slog.Logger) *Server {
-	return &Server{cfg: cfg, store: st, streams: svc, log: log, ips: newIPLimiters()}
+	return &Server{cfg: cfg, store: st, streams: svc, log: log, ips: newIPLimiters(), trusted: cfg.TrustedProxies}
 }
 
 // Handler builds the route table.
@@ -75,7 +77,7 @@ type registerRequest struct {
 // belt-and-suspenders bound: even a leaked invite code cannot mint unbounded
 // accounts.
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
-	if !s.ips.Allow(clientIP(r)) {
+	if !s.ips.Allow(peer.ClientIP(r, s.trusted)) {
 		writeError(w, http.StatusTooManyRequests, "registration rate limit exceeded; slow down")
 		return
 	}
@@ -373,26 +375,6 @@ func (s *Server) serverError(w http.ResponseWriter, r *http.Request, err error) 
 	writeError(w, http.StatusInternalServerError, "internal error")
 }
 
-// clientIP extracts the originating client address. It trusts
-// X-Forwarded-For when present — deployments behind a reverse proxy
-// should set it; direct clients cannot (they would be the RemoteAddr).
-func clientIP(r *http.Request) string {
-	if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
-		first := strings.TrimSpace(strings.SplitN(fwd, ",", 2)[0])
-		if first != "" {
-			if host, _, err := net.SplitHostPort(first); err == nil {
-				return host
-			}
-			return first
-		}
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
-}
-
 // ipLimiters rate-limits registration per client IP. Registration is a
 // rare event; the default is deliberately tight.
 //
@@ -401,8 +383,9 @@ func clientIP(r *http.Request) string {
 // Stream-creation caps (ROADMAP.md §7) arrive with the stream tools in
 // M2.
 type ipLimiters struct {
-	mu sync.Mutex
-	m  map[string]*ipEntry
+	mu  sync.Mutex
+	m   map[string]*ipEntry
+	max int
 }
 
 type ipEntry struct {
@@ -419,18 +402,28 @@ func (l *ipLimiters) Allow(ip string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	e, ok := l.m[ip]
-	if !ok {
-		e = &ipEntry{lim: rate.NewLimiter(rate.Limit(0.2), 3)} // 3 burst, then 1 per 5s
-		l.m[ip] = e
+	if e, ok := l.m[ip]; ok {
+		e.last = time.Now()
+		return e.lim.Allow()
 	}
-	e.last = time.Now()
-
-	// Opportunistic sweep keeps the map bounded.
-	for k, v := range l.m {
-		if time.Since(v.last) > time.Hour {
-			delete(l.m, k)
+	if len(l.m) >= l.maxKeys() {
+		for k, v := range l.m {
+			if time.Since(v.last) > time.Hour {
+				delete(l.m, k)
+			}
 		}
 	}
+	if len(l.m) >= l.maxKeys() {
+		return false
+	}
+	e := &ipEntry{lim: rate.NewLimiter(rate.Limit(0.2), 3), last: time.Now()} // 3 burst, then 1 per 5s
+	l.m[ip] = e
 	return e.lim.Allow()
+}
+
+func (l *ipLimiters) maxKeys() int {
+	if l.max > 0 {
+		return l.max
+	}
+	return peer.MaxLimiterKeys
 }

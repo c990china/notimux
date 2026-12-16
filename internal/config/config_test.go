@@ -34,8 +34,26 @@ func TestFromEnvDefaults(t *testing.T) {
 	if c.SecretKey != "" || c.SecretKeyFile != "notimux.db.key" {
 		t.Fatalf("secret key defaults: %q, %q", c.SecretKey, c.SecretKeyFile)
 	}
+	if c.TrustedProxiesRaw != "" || c.TrustedProxies != nil {
+		t.Fatalf("trusted proxies should default empty: %+v", c.TrustedProxies)
+	}
 	if !c.FeedsEnabled {
 		t.Fatal("FeedsEnabled should default on — the feed is a feature, not an opt-in")
+	}
+}
+
+func TestTrustedProxiesParse(t *testing.T) {
+	t.Setenv("NOTIMUX_TRUSTED_PROXIES", "10.0.0.0/8, 172.17.0.1")
+	c, err := FromEnv()
+	if err != nil {
+		t.Fatalf("FromEnv: %v", err)
+	}
+	if len(c.TrustedProxies) != 2 {
+		t.Fatalf("trusted = %v", c.TrustedProxies)
+	}
+	t.Setenv("NOTIMUX_TRUSTED_PROXIES", "not-a-cidr")
+	if _, err := FromEnv(); err == nil {
+		t.Fatal("bad trusted proxy list should fail startup")
 	}
 }
 

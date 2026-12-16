@@ -119,6 +119,35 @@ func TestSignerSatisfiesInboundSWHVerifier(t *testing.T) {
 	}
 }
 
+// TestSignerSatisfiesInboundSWHVerifierMintedSecret extends the M6
+// cross-check to the credential the swh ingest adapter actually hands
+// out (issue #8): Configure → decode like a sender library →
+// SignHeaders → the inbound verifier accepts.
+func TestSignerSatisfiesInboundSWHVerifierMintedSecret(t *testing.T) {
+	res, err := (ingest.SWHAdapter{}).Configure(context.Background(), ingest.ConfigureRequest{StreamID: "strm_x", BaseURL: "https://h.example.com"})
+	if err != nil {
+		t.Fatalf("configure: %v", err)
+	}
+	key, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(res.Secret, "whsec_"))
+	if err != nil {
+		t.Fatalf("minted secret is not standard base64: %v", err)
+	}
+
+	body := []byte(`{"eventId":"e_minted"}`)
+	id, err := MintID("evt_", 16)
+	if err != nil {
+		t.Fatalf("mint id: %v", err)
+	}
+	h := http.Header{}
+	for k, v := range SignHeaders([][]byte{key}, id, time.Now(), body) {
+		h.Set(k, v)
+	}
+	d := ingest.Delivery{Header: h, Body: body}
+	if err := (ingest.SWHAdapter{}).Verify(context.Background(), res.IngestConfig, d); err != nil {
+		t.Fatalf("inbound verifier rejected outbound signing under the minted secret: %v", err)
+	}
+}
+
 // TestSignHeadersDistinctIdsDistinctSignatures: since SEP-3415 forbids
 // deriving the webhook-id from eventId, the per-attempt mint means each
 // redelivery signs different bytes under different ids — the receiver's

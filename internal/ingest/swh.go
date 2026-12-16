@@ -28,7 +28,7 @@ func (SWHAdapter) Source() string      { return "swh" }
 func (SWHAdapter) Description() string { return "Standard Webhooks senders (webhook-signature)" }
 
 func (a SWHAdapter) Configure(_ context.Context, req ConfigureRequest) (ConfigureResult, error) {
-	secret, err := mintBase64("whsec_", 32)
+	secret, err := mintStdBase64("whsec_", 32)
 	if err != nil {
 		return ConfigureResult{}, err
 	}
@@ -49,7 +49,7 @@ func (a SWHAdapter) Rotate(_ context.Context, raw json.RawMessage, _ ConfigureRe
 	if err != nil {
 		return RotateResult{}, fmt.Errorf("ingest: swh rotate: %w", err)
 	}
-	secret, err := mintBase64("whsec_", 32)
+	secret, err := mintStdBase64("whsec_", 32)
 	if err != nil {
 		return RotateResult{}, err
 	}

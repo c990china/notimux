@@ -176,12 +176,29 @@ func mintHex(n int) (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
+// mintBase64 mints prefix + raw URL-safe base64 (unpadded) of n
+// random bytes — for opaque tokens compared as whole strings, like the
+// generic adapter's bearer tokens. Never for a credential a peer will
+// base64-decode: raw URL-safe output does not round-trip through
+// StdEncoding (issue #8).
 func mintBase64(prefix string, n int) (string, error) {
 	buf, err := mintBytes(n)
 	if err != nil {
 		return "", err
 	}
 	return prefix + base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+// mintStdBase64 mints prefix + standard base64 (padded) of n random
+// bytes — for credentials a peer will standard-base64-decode. Standard
+// Webhooks senders and SWHAdapter.Verify both decode whsec_ secrets
+// this way (issue #8).
+func mintStdBase64(prefix string, n int) (string, error) {
+	buf, err := mintBytes(n)
+	if err != nil {
+		return "", err
+	}
+	return prefix + base64.StdEncoding.EncodeToString(buf), nil
 }
 
 // decodeConfig unmarshals an adapter config, tolerating nil (a crash

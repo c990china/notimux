@@ -81,12 +81,14 @@ receipt; recreate the stream, then the automation.
   Webhooks (`webhook-id`, `webhook-timestamp`, `webhook-signature`,
   plus `X-MCP-Subscription-Id`) — **verify signatures; trust nothing
   unsigned**.
-- **Dedup by the body's `eventId`**, never by `webhook-id`: the spec
-  forbids deriving `webhook-id` from `eventId` (it is upstream
-  material), so notimux mints one per delivered message and reuses it
-  across that message's retries. Redeliveries carry a stable
-  `eventId` in the body — that is your dedup key, and at-least-once
-  means you will see repeats.
+- **Dedup.** notimux mints a `webhook-id` per delivered message and
+  reuses it across that message's retries while the process stays up.
+  It is not stable across restart ([#14](https://github.com/typographtech/notimux/issues/14)).
+  The spec wants receivers to dedupe on `webhook-id`, and forbids
+  deriving that id from `eventId`. Until #14 is fixed, a receiver that
+  only dedupes on `webhook-id` will treat a restart as new messages.
+  The body's `eventId` is the stable key the code actually gives you.
+  At-least-once means you will see repeats.
 - The response is `{id, refreshBefore, cursor, truncated,
   deliveryStatus}`: **`refreshBefore` is the authoritative grant** —
   schedule your refresh loop from it, before it lapses. TTL values
@@ -107,8 +109,11 @@ receipt; recreate the stream, then the automation.
   time, no redirects followed). Same-box agents: use poll or push.
 - Control envelopes ride the same signing: `{"type":"gap","cursor":…}`
   (positions you will never see) and
-  `{"type":"terminated","error":{…}}` (the subscription has ended —
-  revocation or sustained-failure GC).
+  `{"type":"terminated","error":{…}}` when access to the stream is
+  revoked. An expired grant is suspended, then swept after the grace,
+  with no envelope. Exhausted retries record `lastError` and stop.
+  Revoking the token that created the grant deletes it and stops the
+  POST, also with no envelope.
 - `deliveryStatus.lastError` is categorical (`connection_refused`,
   `timeout`, `tls_error`, `http_4xx`, `http_5xx`) — never raw endpoint
   responses.

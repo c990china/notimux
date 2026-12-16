@@ -493,8 +493,8 @@ with `EventID` from a transport header or server-minted, and every consumer's
 degraded path (§2, rule 5) keeps working.
 
 `get_stream` shows ingestion-config *status* (secret set, limits, verified
-senders) but never secret material. Secrets needed for HMAC verification are
-stored as-is (encryption at rest is future work, §14).
+senders) but never secret material. The recoverable secrets themselves
+are sealed at rest, as above.
 
 ---
 

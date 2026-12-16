@@ -73,10 +73,11 @@ The load-bearing properties; full detail lives in [ROADMAP.md](ROADMAP.md):
   cap), `subscribe_as` (creates a synthetic second tenant's
   subscription, identity-only and deliberately lapsed so the delivery
   engine suspends it — nothing is ever POSTed), and
-  `subscription_exists` (read-only registry lookup). None of them
-  exposes state an ordinary account could not already reach, and the
-  startup log shows the profile's state — but a production instance
-  should leave it off on principle.
+  `subscription_exists` (read-only registry lookup). `subscribe_as`
+  can mint a fixture account outside the invite code and
+  `NOTIMUX_MAX_ACCOUNTS` ([#23](https://github.com/typographtech/notimux/issues/23)).
+  The startup log shows the profile's state. A production instance
+  should leave it off.
 
 ## Deployment notes
 

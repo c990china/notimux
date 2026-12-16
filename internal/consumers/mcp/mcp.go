@@ -375,13 +375,13 @@ func (s *Server) addSetStreamSecret() {
 }
 
 type rotateSecretOut struct {
-	Secret string `json:"secret" jsonschema:"the new secret, shown once — store it now; the previous one stays valid for the grace window"`
+	Secret string `json:"secret" jsonschema:"the new secret, shown once — store it now. On github, stripe, and swh the previous secret stays valid for the grace window. On generic the cutover is immediate."`
 }
 
 func (s *Server) addRotateSecret() {
 	mcp.AddTool(s.sdk, &mcp.Tool{
 		Name:        "rotate_secret",
-		Description: "Rotate a stream's notimux-generated secret (github, swh, generic). The previous secret stays valid for a 24h grace window so in-flight deliveries pass.",
+		Description: "Rotate a stream's notimux-generated secret (github, swh, generic). On github, stripe, and swh the previous secret stays valid for 24h so in-flight deliveries pass. Generic cuts over immediately: the previous token is stored and not accepted.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in streamIDIn) (*mcp.CallToolResult, rotateSecretOut, error) {
 		owner, err := s.principal(ctx, req.Extra)
 		if err != nil {

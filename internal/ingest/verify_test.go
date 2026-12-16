@@ -199,22 +199,27 @@ func TestStripeVerifyPrevSecretGrace(t *testing.T) {
 	}
 }
 
-func swhDelivery(t *testing.T, secretB64 string, body []byte, age time.Duration) (json.RawMessage, Delivery) {
-	t.Helper()
-	id := "msg_swh_001"
+// swhSignedDelivery builds one Standard Webhooks delivery the way a
+// sender library does: HMAC-SHA256 over "id.timestamp.body" under
+// key, carried as a single "v1,<base64>" signature field.
+func swhSignedDelivery(key []byte, id string, body []byte, age time.Duration) Delivery {
 	ts := time.Now().Add(-age).Unix()
 	tsStr := strconvItoa(ts)
-	secretBytes, _ := base64.StdEncoding.DecodeString(strings.TrimPrefix(secretB64, "whsec_"))
-	mac := hmacSHA256(secretBytes, id+"."+tsStr+"."+string(body))
-	sig := "v1," + base64.StdEncoding.EncodeToString(mac)
-	d := Delivery{
+	mac := hmacSHA256(key, id+"."+tsStr+"."+string(body))
+	return Delivery{
 		Header: http.Header{
 			"Webhook-Id":        {id},
 			"Webhook-Timestamp": {tsStr},
-			"Webhook-Signature": {sig},
+			"Webhook-Signature": {"v1," + base64.StdEncoding.EncodeToString(mac)},
 		},
 		Body: body,
 	}
+}
+
+func swhDelivery(t *testing.T, secretB64 string, body []byte, age time.Duration) (json.RawMessage, Delivery) {
+	t.Helper()
+	secretBytes, _ := base64.StdEncoding.DecodeString(strings.TrimPrefix(secretB64, "whsec_"))
+	d := swhSignedDelivery(secretBytes, "msg_swh_001", body, age)
 	cfg, _ := json.Marshal(swhConfig{Secret: secretB64})
 	return cfg, d
 }
@@ -263,6 +268,93 @@ func TestSWHVerify(t *testing.T) {
 	}
 	if _, has := meta["webhook-signature"]; has {
 		t.Fatal("Meta must never record the credential-derived signature")
+	}
+}
+
+// TestSWHConfigureSecretRoundTrip pins the mint encoding (issue #8):
+// the secret Configure hands out must be usable by a Standard Webhooks
+// sender — standard-base64-decoded, then HMAC'd over
+// "id.timestamp.body" — and satisfy Verify against the config
+// Configure actually stored.
+func TestSWHConfigureSecretRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	a := SWHAdapter{}
+	res, err := a.Configure(ctx, ConfigureRequest{StreamID: "strm_swh", BaseURL: "https://h.example.com"})
+	if err != nil {
+		t.Fatalf("configure: %v", err)
+	}
+
+	// A sender library standard-base64-decodes the whsec_ value.
+	if !strings.HasPrefix(res.Secret, "whsec_") {
+		t.Fatalf("minted secret %q lacks the whsec_ prefix", res.Secret)
+	}
+	key, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(res.Secret, "whsec_"))
+	if err != nil {
+		t.Fatalf("minted secret is not standard base64: %v", err)
+	}
+	if len(key) != 32 {
+		t.Fatalf("minted key = %d bytes, want 32", len(key))
+	}
+
+	d := swhSignedDelivery(key, "msg_mint_1", []byte(`{"event":"round.trip"}`), 0)
+	if err := a.Verify(ctx, res.IngestConfig, d); err != nil {
+		t.Fatalf("delivery signed with the minted secret rejected: %v", err)
+	}
+}
+
+// TestSWHRotateSecretRoundTrip: Rotate mints a usable secret too, and
+// a delivery signed with the pre-rotation secret passes within the
+// grace window — after the window, only the new secret does (issue #8).
+func TestSWHRotateSecretRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	a := SWHAdapter{}
+	req := ConfigureRequest{StreamID: "strm_swh", BaseURL: "https://h.example.com"}
+	first, err := a.Configure(ctx, req)
+	if err != nil {
+		t.Fatalf("configure: %v", err)
+	}
+	rot, err := a.Rotate(ctx, first.IngestConfig, req)
+	if err != nil {
+		t.Fatalf("rotate: %v", err)
+	}
+
+	newKey, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(rot.Secret, "whsec_"))
+	if err != nil {
+		t.Fatalf("rotated secret is not standard base64: %v", err)
+	}
+	oldKey, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(first.Secret, "whsec_"))
+	if err != nil {
+		t.Fatalf("pre-rotation secret is not standard base64: %v", err)
+	}
+
+	body := []byte(`{"event":"rotated"}`)
+	fresh := swhSignedDelivery(newKey, "msg_rot_new", body, 0)
+	if err := a.Verify(ctx, rot.IngestConfig, fresh); err != nil {
+		t.Fatalf("delivery signed with the rotated secret rejected: %v", err)
+	}
+
+	// In-flight delivery signed with the pre-rotation secret passes
+	// within the grace window.
+	inFlight := swhSignedDelivery(oldKey, "msg_rot_old", body, 0)
+	if err := a.Verify(ctx, rot.IngestConfig, inFlight); err != nil {
+		t.Fatalf("in-flight delivery signed with the previous secret should pass: %v", err)
+	}
+
+	// After the window expires, only the current secret passes.
+	var cfg swhConfig
+	if err := json.Unmarshal(rot.IngestConfig, &cfg); err != nil {
+		t.Fatalf("unmarshal rotated config: %v", err)
+	}
+	cfg.PrevExpires = time.Now().Add(-time.Minute)
+	expired, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal expired config: %v", err)
+	}
+	if err := a.Verify(ctx, expired, inFlight); err == nil {
+		t.Fatal("previous secret should fail after the grace window")
+	}
+	if err := a.Verify(ctx, expired, fresh); err != nil {
+		t.Fatalf("current secret should still pass after the grace window: %v", err)
 	}
 }
 

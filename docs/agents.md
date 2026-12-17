@@ -20,7 +20,8 @@ Full run records: `docs/manual-tests/` (OpenCode 2.4.5, live) and
 5. subscribe, in whichever mode your client supports:
        events/poll        stateless, resume from cursor
        events/stream      push, long-lived SSE with heartbeats
-       events/subscribe   signed webhook-out to your own https URL
+       events/subscribe   signed webhook-out to your own https URL,
+                          resume from cursor
 ```
 
 The stream ID appears in every subscription argument; feeds live at
@@ -101,6 +102,17 @@ receipt; recreate the stream, then the automation.
   subscribe's; there is no top-level form, and a body missing it is
   `-32602`) — and answers an empty result; an unknown key is
   `-32023`.
+- **Cursors.** The response's `cursor` and every event body's
+  `cursor` are the same watermark: everything at or before it is
+  acknowledged or abandoned. Persist the last body cursor you
+  processed — after an unsubscribe cycle or a lapsed grant,
+  re-subscribe with it and delivery resumes from there, replaying
+  at-least-once what you already hold (`maxAgeMs` optional, bounding
+  how far back the replay reaches; ignored with a null cursor, which
+  starts from now). `truncated: true` means delivery starts later
+  than the cursor you sent — retention took positions, the
+  `maxAgeMs` floor skipped them, or the live grant had already moved
+  past it.
 - Before activation, the server POSTs
   `{"type":"verification","challenge":…}` signed like any delivery —
   answer 2xx with the challenge echoed (raw body or
@@ -111,12 +123,14 @@ receipt; recreate the stream, then the automation.
   private ranges are refused by design (SSRF guard; validated at dial
   time, no redirects followed). Same-box agents: use poll or push.
 - Control envelopes ride the same signing: `{"type":"gap","cursor":…}`
-  (positions you will never see) and
+  (a position you will never see — evicted by retention, or abandoned
+  after retries are exhausted; persist its cursor and move on) and
   `{"type":"terminated","error":{…}}` when access to the stream is
   revoked. An expired grant is suspended, then swept after the grace,
-  with no envelope. Exhausted retries record `lastError` and stop.
-  Revoking the token that created the grant deletes it and stops the
-  POST, also with no envelope.
+  with no envelope. Exhausted retries are announced by that gap
+  envelope and recorded in `lastError`. Revoking the token that
+  created the grant deletes it and stops the POST, also with no
+  envelope.
 - `deliveryStatus.lastError` is categorical (`connection_refused`,
   `timeout`, `tls_error`, `http_4xx`, `http_5xx`) — never raw endpoint
   responses.

@@ -264,6 +264,47 @@ func TestAppendMintsEmptyEventID(t *testing.T) {
 	}
 }
 
+// TestFirstSeqNotBefore pins the core.Log time probe over the real
+// broker: the answer resolves against the broker's store clock (the
+// contract allows this — store time runs at or after ReceivedAt), so a
+// floor between two stores lands on the next message, a floor before
+// everything lands on the oldest, and a floor after everything (or a
+// missing/empty stream) answers none.
+func TestFirstSeqNotBefore(t *testing.T) {
+	ctx := context.Background()
+	b := testBus(t)
+	const stream = "strm_floor"
+
+	if err := b.EnsureStream(ctx, stream); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+
+	// An empty stream: nothing is that new, not an error.
+	if seq, ok, err := b.FirstSeqNotBefore(ctx, stream, time.Now().Add(time.Hour)); err != nil || ok {
+		t.Fatalf("empty stream, future floor: seq %d ok %v err %v — want none", seq, ok, err)
+	}
+
+	mustAppend(t, b, stream, "evt_1", []byte("one"))
+	mustAppend(t, b, stream, "evt_2", []byte("two"))
+	if seq, ok, err := b.FirstSeqNotBefore(ctx, stream, time.Now().Add(-time.Hour)); err != nil || !ok || seq != 1 {
+		t.Fatalf("past floor = seq %d ok %v (%v), want 1 — the oldest stored", seq, ok, err)
+	}
+
+	// A floor landing between two stores: the first message stored at
+	// or after it.
+	mustAppend(t, b, stream, "evt_3", []byte("three"))
+	mid := time.Now()
+	mustAppend(t, b, stream, "evt_4", []byte("four"))
+	if seq, ok, err := b.FirstSeqNotBefore(ctx, stream, mid); err != nil || !ok || seq != 4 {
+		t.Fatalf("mid floor = seq %d ok %v (%v), want 4", seq, ok, err)
+	}
+
+	// A missing stream reports none, not an error.
+	if seq, ok, err := b.FirstSeqNotBefore(ctx, "strm_never", time.Now()); err != nil || ok {
+		t.Fatalf("missing stream: seq %d ok %v err %v — want none", seq, ok, err)
+	}
+}
+
 func TestStreamsListing(t *testing.T) {
 	ctx := context.Background()
 	b := testBus(t)

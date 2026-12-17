@@ -351,6 +351,56 @@ func (b *Bus) Tail(ctx context.Context, streamID string) (int64, error) {
 	return int64(info.State.LastSeq), nil
 }
 
+// FirstSeqNotBefore implements core.Log: the broker's own answer — an
+// ephemeral DeliverByStartTime consumer fetches the first message
+// stored at or after notBefore. Store time runs at or after the
+// envelope's ReceivedAt (publish follows receipt), so this answer sits
+// at or before the exact ReceivedAt-first: the replay window it shapes
+// can only keep a boundary envelope the exact floor would skip, never
+// skip one it would keep. A stream with nothing that new reports none.
+func (b *Bus) FirstSeqNotBefore(ctx context.Context, streamID string, notBefore time.Time) (int64, bool, error) {
+	s, ok, err := b.lookup(ctx, streamID)
+	if err != nil || !ok {
+		return 0, false, err
+	}
+	// An ephemeral, named pull consumer per probe — the same shape
+	// Read uses: the name lets us clean it up by construction, and
+	// InactiveThreshold is the backstop.
+	name, err := readConsumerName()
+	if err != nil {
+		return 0, false, err
+	}
+	c, err := s.CreateConsumer(ctx, jetstream.ConsumerConfig{
+		Name:              name,
+		DeliverPolicy:     jetstream.DeliverByStartTimePolicy,
+		OptStartTime:      &notBefore,
+		InactiveThreshold: 30 * time.Second,
+	})
+	if err != nil {
+		return 0, false, fmt.Errorf("bus: floor consumer on %s: %w", streamID, err)
+	}
+	defer func() {
+		_ = b.js.DeleteConsumer(context.Background(), streamName(streamID), name)
+	}()
+	batch, err := c.Fetch(1, jetstream.FetchMaxWait(readWait))
+	if err != nil {
+		return 0, false, fmt.Errorf("bus: floor probe on %s: %w", streamID, err)
+	}
+	for m := range batch.Messages() {
+		md, merr := m.Metadata()
+		if merr != nil {
+			return 0, false, fmt.Errorf("bus: floor probe metadata: %w", merr)
+		}
+		return int64(md.Sequence.Stream), true, nil
+	}
+	// An expired max-wait is the "nothing that new" answer, not an
+	// error.
+	if err := batch.Error(); err != nil && !errors.Is(err, nats.ErrTimeout) {
+		return 0, false, fmt.Errorf("bus: floor probe on %s: %w", streamID, err)
+	}
+	return 0, false, nil
+}
+
 // info returns stream state, or (nil, nil) for a stream that has never
 // been provisioned.
 func (b *Bus) info(ctx context.Context, streamID string) (*jetstream.StreamInfo, error) {

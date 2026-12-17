@@ -74,13 +74,20 @@ type SubscribeDelivery struct {
 // SubscribeEventsParams per the spec: name + arguments identify the
 // subscription (same identity as poll/stream); delivery carries the
 // webhook target; ttlMs bounds the grant (number | null; null requests
-// no-expiry, which notimux answers with its finite default).
+// no-expiry, which notimux answers with its finite default). cursor is
+// optional and nullable (absent == null, meaning start from now) and
+// is the replay point on a lapsed or restarted subscription (#9);
+// maxAgeMs bounds how far back that replay reaches, ignored when the
+// cursor is null (the spec's Cursor Lifecycle, the same reading poll
+// and push take).
 type SubscribeEventsParams struct {
 	mcp.ParamsBase
 	Name      string            `json:"name"`
 	Arguments json.RawMessage   `json:"arguments,omitempty"`
 	Delivery  SubscribeDelivery `json:"delivery"`
 	TtlMs     *int64            `json:"ttlMs,omitempty"`
+	Cursor    *string           `json:"cursor,omitempty"`
+	MaxAgeMs  *int64            `json:"maxAgeMs,omitempty"`
 }
 
 // DeliveryStatus is the subscription's visible state — active, the
@@ -234,6 +241,82 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 	ttl := ttlFromSuggestion(params.TtlMs)
 
 	now := time.Now()
+
+	// The replay point (#9): a null cursor starts at the current tail
+	// (delivery from now); a supplied cursor is where a lapsed or
+	// restarted subscription resumes from — everything before it the
+	// client already holds settled. Retention and the maxAgeMs floor
+	// may clamp it forward; a live consumer may already sit past it
+	// (the seam contract: a refresh never rewinds). The response's
+	// truncated, computed from what the client sent, is the receipt
+	// for every one of those.
+	var floor time.Time
+	if params.MaxAgeMs != nil {
+		if *params.MaxAgeMs < 0 {
+			return nil, errInvalidParams("maxAgeMs must be non-negative")
+		}
+		if params.Cursor != nil {
+			floor = now.Add(-time.Duration(*params.MaxAgeMs) * time.Millisecond)
+		} else {
+			s.opts.Logger.Debug("maxAgeMs ignored: null cursor starts from now",
+				"stream", args.Stream, "max_age_ms", *params.MaxAgeMs)
+		}
+	}
+	var start, cursorSeq int64
+	supplied := params.Cursor != nil && *params.Cursor != ""
+	if !supplied {
+		tail, terr := s.log().Tail(ctx, args.Stream)
+		if terr != nil {
+			// Fail rather than provision from a guess: a silent zero
+			// (the old currentTail behavior) would replay the
+			// stream's entire history at the receiver.
+			return nil, errInternal("log unavailable")
+		}
+		start = tail
+	} else {
+		seq, derr := decodePollCursor(*params.Cursor, args.Stream)
+		if derr != nil {
+			return nil, errInvalidParams("invalid cursor")
+		}
+		start, cursorSeq = seq, seq
+		tail, terr := s.log().Tail(ctx, args.Stream)
+		if terr != nil {
+			return nil, errInternal("log unavailable")
+		}
+		// Retention clamp — soft on a probe failure: the broker
+		// provisions a start below the retained range from its own
+		// oldest anyway, so a missed clamp costs nothing it does not
+		// already correct.
+		if oldest, has, oerr := s.log().OldestSeq(ctx, args.Stream); oerr == nil && has && start < oldest-1 {
+			start = oldest - 1
+		}
+		// The maxAgeMs floor: replay only what is recent enough. Soft
+		// for the same reason — an unclamped start replays events the
+		// client's own cursor claimed settled: at-least-once, never a
+		// loss.
+		if !floor.IsZero() {
+			if first, has, ferr := s.log().FirstSeqNotBefore(ctx, args.Stream, floor); ferr == nil {
+				candidate := first - 1
+				if !has {
+					// Nothing retained is that recent: the replay
+					// window is empty — deliver from now.
+					candidate = tail
+				}
+				if candidate > start {
+					start = candidate
+				}
+			}
+		}
+		// A cursor beyond the tail (possible after a stream delete and
+		// recreate — positions restart at 1): start from now, the
+		// honest equivalent of "later than everything real". NOT
+		// truncated — delivery starting earlier than the client asked
+		// is redundancy, not loss.
+		if start > tail {
+			start = tail
+		}
+	}
+
 	// The per-(principal, url) verification cache (spec): a callback
 	// proven live recently spares the re-subscribe the handshake.
 	// Trust assumption (M6 review, recorded): the cache proves endpoint
@@ -334,12 +417,12 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 		sub.Status = store.WebhookSubActive
 	}
 
-	// The grant's position: the watermark the queue starts (or
-	// resumed) from — the same safe-to-persist cursor the response
+	// The grant's position: the replay point resolved above for a
+	// fresh consumer — the same safe-to-persist cursor the response
 	// returns and every delivery carries. An existing consumer keeps
 	// its state (the seam contract), so a refresh never rewinds or
 	// duplicates; a reactivation resumes its pending set.
-	if err := s.opts.Queue.Ensure(ctx, args.Stream, sub.ID, currentTail(ctx, s, args.Stream)); err != nil {
+	if err := s.opts.Queue.Ensure(ctx, args.Stream, sub.ID, start); err != nil {
 		return nil, errInternal("delivery queue unavailable")
 	}
 	// Revoke may have deleted the grant between the upsert and the
@@ -355,8 +438,17 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 	if err != nil {
 		return nil, errInternal("delivery queue unavailable")
 	}
+	// truncated, computed from what the client sent (#9): a supplied
+	// cursor that delivery starts later than — a retention or maxAgeMs
+	// clamp moved the start forward (for a fresh consumer the
+	// watermark IS the start), or a live consumer's floor already sits
+	// past it (a refresh never rewinds). A null cursor keeps the
+	// retention-gap report: the watermark precedes what is still
+	// retained.
 	truncated := false
-	if oldest, has, oerr := s.log().OldestSeq(ctx, args.Stream); oerr == nil && has && wm < oldest-1 {
+	if supplied {
+		truncated = wm > cursorSeq
+	} else if oldest, has, oerr := s.log().OldestSeq(ctx, args.Stream); oerr == nil && has && wm < oldest-1 {
 		truncated = true
 	}
 
@@ -408,16 +500,6 @@ func (s *Server) grantGone(ctx context.Context, id string) (bool, error) {
 		return false, err
 	}
 	return true, nil
-}
-
-// currentTail is the grant's null-cursor start position for a fresh
-// subscription (an existing consumer ignores it).
-func currentTail(ctx context.Context, s *Server, streamID string) int64 {
-	tail, err := s.log().Tail(ctx, streamID)
-	if err != nil {
-		return 0
-	}
-	return tail
 }
 
 // verifyCallback runs the handshake with its own timeout; a hanging

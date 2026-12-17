@@ -144,7 +144,9 @@ Rules — enforced by review and by tests:
                                └──────────────────────────┘
 
  Log API (core): Append(env) → seq · Read(stream, afterSeq, limit)
-                 · OldestSeq(stream)  [truncated detection] · Tail(stream)
+                 · OldestSeq(stream)  [truncated detection]
+                 · FirstSeqNotBefore(stream, notBefore)  [maxAgeMs replay floor]
+                 · Tail(stream)
  Consumers read via the log API and create their own JetStream consumers
  (push = ephemeral ordered; webhook-out = durable pull).
 ```
@@ -301,12 +303,27 @@ reference for ambiguous corners.
   url, secret}, ttlMs}` — TTL values clamp to the server's bounds and
   announce the grant via `refreshBefore`; there is no rejection path
   (an explicit `ttlMs: null` requests no-expiry; notimux answers with
-  its finite default, which the suite grades as allowed). The response
+  its finite default, which the suite grades as allowed). `cursor` and
+  `maxAgeMs` ride the same optionality poll and stream give them: a
+  supplied cursor is the replay point a lapsed or restarted
+  subscription resumes from, retention clamping it to the oldest
+  retained position and `maxAgeMs` bounding the window through the
+  log's `FirstSeqNotBefore` probe (#9 — the M6 shape dropped both
+  fields and provisioned at the tail, so a restart lost the retained
+  window and a client's persisted cursor was unusable). The response
   is `{id, refreshBefore, cursor, truncated, deliveryStatus}` — `id`
   derived deterministically over the key (truncated SHA-256), so a
   refresh after even an unsubscribe cycle addresses the same
   subscription; `refreshBefore` (always present, nullable) is the
-  authoritative grant; `cursor` is the safe-to-persist watermark.
+  authoritative grant; `cursor` is the safe-to-persist watermark, and
+  `truncated` is computed from what the client sent — a supplied
+  cursor delivery starts later than, or a retention gap for a null
+  one. The same watermark rides every event body — the ack floor
+  stamped per batch, never the event's own position (#9: an own-seq
+  body could name a position as settled while an earlier event was
+  still in retry, and a receiver persisting it would skip that event
+  on resume) — and an abandonment posts its `gap` notice before the
+  floor advances past the position it will never deliver.
   `deliveryStatus.lastError` is from the spec's enum
   (`connection_refused`, `timeout`, `tls_error`, `http_4xx`,
   `http_5xx`, `challenge_failed`) — never raw endpoint responses.

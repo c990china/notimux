@@ -290,9 +290,13 @@ func TestWebhookDeliveryEndToEnd(t *testing.T) {
 		if body.Data.Body["n"] != wantIDs[i] {
 			t.Fatalf("post %d data.body = %v", i, body.Data.Body)
 		}
+		// #9: the body cursor is the watermark, never the event's own
+		// position. It must decode and sit strictly behind the event
+		// being delivered — the ack floor cannot cover an event still
+		// being attempted.
 		seq, err := decodePollCursor(body.Cursor, streamID)
-		if err != nil || seq != int64(i+1) {
-			t.Fatalf("post %d cursor decodes to seq %d (%v), want %d", i, seq, err, i+1)
+		if err != nil || seq >= int64(i+1) {
+			t.Fatalf("post %d cursor decodes to seq %d (%v), want it behind %d", i, seq, err, i+1)
 		}
 	}
 
@@ -405,6 +409,26 @@ func TestWebhookGiveUp(t *testing.T) {
 		t.Fatalf("attempts = %d after give-up, want 5", n)
 	}
 
+	// The abandonment notice (#9): one gap envelope for the position the
+	// receiver will never see successfully delivered, its cursor the
+	// hole's end — the abandoned position itself. It went out before the
+	// abandoning ack, so the floor the next body carries has already
+	// passed the hole, notice first.
+	gaps := recv.envelopePosts("gap")
+	if len(gaps) != 1 {
+		t.Fatalf("abandonment gap envelopes = %d, want 1: %+v", len(gaps), gaps)
+	}
+	var gapBody struct {
+		Type   string `json:"type"`
+		Cursor string `json:"cursor"`
+	}
+	if err := json.Unmarshal(gaps[0].Body, &gapBody); err != nil || gapBody.Type != "gap" {
+		t.Fatalf("gap body: %v %s", err, gaps[0].Body)
+	}
+	if seq, err := decodePollCursor(gapBody.Cursor, streamID); err != nil || seq != 1 {
+		t.Fatalf("gap cursor = seq %d (%v), want 1 — the abandoned position", seq, err)
+	}
+
 	// The receipt is categorical (the spec's enum) and visible on the
 	// status read path: the final attempt was a 500.
 	again := mustSubscribe(ctx, t, cs, "github.webhook", streamID, rs.URL, secretString, nil)
@@ -413,11 +437,24 @@ func TestWebhookGiveUp(t *testing.T) {
 	}
 
 	// The subscription is not suspended (the deferred spec MAY): the
-	// next event delivers normally.
+	// next event delivers normally — and its body cursor sits past the
+	// abandoned position, the floor having advanced behind the notice.
 	appendEnvelope(t, log, streamID, "evt_after", time.Now())
 	waitFor(t, 3*time.Second, "delivery after a give-up", func() bool {
 		return recv.attemptsFor("evt_after") == 1
 	})
+	for _, p := range recv.eventPosts() {
+		if p.Key != "evt_after" {
+			continue
+		}
+		var body eventBody
+		if err := json.Unmarshal(p.Body, &body); err != nil {
+			t.Fatalf("evt_after body: %v", err)
+		}
+		if seq, err := decodePollCursor(body.Cursor, streamID); err != nil || seq != 1 {
+			t.Fatalf("evt_after cursor = seq %d (%v), want 1 — the floor past the abandoned hole", seq, err)
+		}
+	}
 }
 
 // TestWebhookGone pins the non-retryable class: 410 is consumed, not
@@ -608,12 +645,109 @@ func TestWebhookOrderTolerance(t *testing.T) {
 		order := []string{posts[0].ID, posts[1].ID, posts[2].ID}
 		t.Fatalf("delivery order = %v, want [evt_first evt_second evt_first]", order)
 	}
-	for _, p := range posts {
+	// #9 in miniature: evt_second was delivered and acknowledged while
+	// evt_first still owed its retry — so every body this sequence
+	// carries must say the watermark sits behind evt_first's position
+	// (0), the ack floor blocked by the pending event. The old bug
+	// stamped evt_second's body with its own position (2), which a
+	// conformant receiver would persist and skip evt_first with.
+	for i, p := range posts {
 		verifyPostSig(t, secret, p)
 		var body eventBody
 		if err := json.Unmarshal(p.Body, &body); err != nil {
 			t.Fatalf("body: %v", err)
 		}
+		if seq, err := decodePollCursor(body.Cursor, streamID); err != nil || seq != 0 {
+			t.Fatalf("post %d (%s) cursor = seq %d (%v), want 0 — the floor behind the pending event", i, p.Key, seq, err)
+		}
+	}
+}
+
+// TestWebhookBodyCursorIsTheWatermark is #9's own pin: event N fails,
+// event N+1 succeeds, and the cursor on N+1's body still sits behind N
+// — the ack floor, never the event's own position. A conformant
+// receiver persists body cursors as its resume point; the old own-seq
+// cursor told it N+1's position was settled while N was still owed, so
+// any later resume skipped N. Once N settles, the floor advances and
+// later bodies say so.
+func TestWebhookBodyCursorIsTheWatermark(t *testing.T) {
+	ctx := context.Background()
+	ts, st, log, queue, _ := newWebhookStack(t, true)
+
+	recv := newDeliveryReceiver()
+	recv.failPolicy = func(id string, attempt int) int {
+		if id == "evt_n" && attempt == 1 {
+			return http.StatusInternalServerError // N fails once
+		}
+		return http.StatusOK
+	}
+	rs := httptest.NewTLSServer(recv)
+	t.Cleanup(rs.Close)
+
+	secretString := testWhsec(t)
+	_, streamID, token := streamWithSource(t, st, "github")
+	cs := subscribeClient(ctx, t, ts.URL, token)
+	res := mustSubscribe(ctx, t, cs, "github.webhook", streamID, rs.URL, secretString, nil)
+
+	appendEnvelope(t, log, streamID, "evt_n", time.Now())  // position 1 = N
+	appendEnvelope(t, log, streamID, "evt_n1", time.Now()) // position 2 = N+1
+
+	// N+1 delivered and acknowledged while N was still owed its retry
+	// (N's first attempt failed; its redelivery rides the broker's
+	// timer). N+1's cursor was stamped at its batch's start, so
+	// whenever the observation lands the stamp is already fixed.
+	waitFor(t, 5*time.Second, "N+1 delivered while N is still owed", func() bool {
+		return recv.attemptsFor("evt_n1") == 1
+	})
+
+	cursorOf := func(key string) int64 {
+		t.Helper()
+		for _, p := range recv.eventPosts() {
+			if p.Key != key {
+				continue
+			}
+			var body eventBody
+			if err := json.Unmarshal(p.Body, &body); err != nil {
+				t.Fatalf("%s body: %v", key, err)
+			}
+			seq, err := decodePollCursor(body.Cursor, streamID)
+			if err != nil {
+				t.Fatalf("%s cursor: %v", key, err)
+			}
+			return seq
+		}
+		t.Fatalf("no post recorded for %s", key)
+		return -1
+	}
+
+	// The pin: N+1's cursor is the pre-batch ack floor — 0, behind N at
+	// position 1. N's own first attempt carries the same floor.
+	if seq := cursorOf("evt_n1"); seq != 0 {
+		t.Fatalf("N+1's cursor = seq %d, want 0 — the watermark behind N, not N+1's own position", seq)
+	}
+	if seq := cursorOf("evt_n"); seq != 0 {
+		t.Fatalf("N's cursor = seq %d, want 0 — its own attempt never settles itself", seq)
+	}
+
+	// N settles on retry; the floor advances past both positions —
+	// waited on directly, so the next assertion reads a provable floor.
+	waitFor(t, 5*time.Second, "the floor past N and N+1", func() bool {
+		wm, err := queue.Watermark(ctx, streamID, res.ID)
+		return err == nil && wm == 2
+	})
+
+	// A later event's body carries the advanced watermark.
+	appendEnvelope(t, log, streamID, "evt_n2", time.Now()) // position 3
+	waitFor(t, 5*time.Second, "delivery past the settled pair", func() bool {
+		return recv.attemptsFor("evt_n2") == 1
+	})
+	if seq := cursorOf("evt_n2"); seq != 2 {
+		t.Fatalf("N+2's cursor = seq %d, want 2 — the floor past the settled pair", seq)
+	}
+
+	// Nothing was abandoned in this run: no gap envelope, no notice.
+	if gaps := recv.envelopePosts("gap"); len(gaps) != 0 {
+		t.Fatalf("gap envelopes = %d, want 0: %+v", len(gaps), gaps)
 	}
 }
 
@@ -735,11 +869,21 @@ func TestWebhookEngineWatermarkErrorSkipsSub(t *testing.T) {
 
 	// Control leg on the untouched subscription: the healthy watermark
 	// delivers on the very same call shape — the skip was the
-	// watermark, nothing else.
+	// watermark, nothing else. And the delivered body carries the
+	// healthy floor read as its cursor (#9) — the same read whose
+	// failure skips the whole subscription.
 	srv.engine.queue = queue
 	srv.engine.deliver(ctx, subB)
-	if posts := recv.eventPosts(); len(posts) != 1 || posts[0].Key != "evt_ctl" {
+	posts := recv.eventPosts()
+	if len(posts) != 1 || posts[0].Key != "evt_ctl" {
 		t.Fatalf("control delivery = %+v", posts)
+	}
+	var ctlBody eventBody
+	if err := json.Unmarshal(posts[0].Body, &ctlBody); err != nil {
+		t.Fatalf("control body: %v", err)
+	}
+	if seq, derr := decodePollCursor(ctlBody.Cursor, subB.StreamID); derr != nil || seq != 0 {
+		t.Fatalf("control cursor = seq %d (%v), want 0 — the floor the batch read", seq, derr)
 	}
 }
 

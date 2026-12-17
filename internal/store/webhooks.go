@@ -18,9 +18,11 @@ import (
 // owner per fact.
 
 // Subscription lifecycle states. Verification runs inside the
-// events/subscribe call: a row is pending only while the handshake is
-// in flight; anything pending longer than the handshake window is a
-// crash leftover, swept by the engine pass.
+// events/subscribe call: only a FIRST subscribe is pending, and only
+// while its handshake is in flight — a refresh of an existing grant
+// verifies first and never demotes the row. Anything pending longer
+// than the handshake window is a crash leftover, swept by the engine
+// pass.
 const (
 	WebhookSubPending = "pending"
 	WebhookSubActive  = "active"

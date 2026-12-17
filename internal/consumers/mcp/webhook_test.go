@@ -912,3 +912,47 @@ func TestWebhookRotationDualSigns(t *testing.T) {
 		t.Fatalf("dual signature did not cover both secrets: %v", matched)
 	}
 }
+
+// TestWebhookSweepRemovesConsumerWithRow pins the #11 sweeper half: a
+// stale pending row takes its consumer with it — the pair leaves
+// together, never the row alone. Pending rows normally have no consumer
+// (provisioning follows verification); this one models the leftover
+// the sweep must still handle correctly.
+func TestWebhookSweepRemovesConsumerWithRow(t *testing.T) {
+	ctx := context.Background()
+	_, st, _, queue, _ := newWebhookStack(t, true)
+
+	acct, streamID, _ := streamWithSource(t, st, "github")
+
+	stale := time.Now().Add(-20 * time.Minute)
+	sub := store.WebhookSubscription{
+		ID:           "sub_sweep_orphan",
+		OwnerAccount: acct.ID,
+		StreamID:     streamID,
+		URL:          "https://cb.example.com/orphan",
+		EventName:    "github.webhook",
+		Arguments:    string(pollArgs(streamID)),
+		Secret:       testWhsec(t),
+		Status:       store.WebhookSubPending,
+		ExpiresAt:    time.Now().Add(24 * time.Hour),
+		CreatedAt:    stale,
+		UpdatedAt:    stale,
+	}
+	// The consumer a crashed handshake would have left behind —
+	// provisioned BEFORE the row, so no engine pass can land between
+	// them and skip it.
+	if err := queue.Ensure(ctx, sub.StreamID, sub.ID, 0); err != nil {
+		t.Fatalf("ensure consumer: %v", err)
+	}
+	if err := st.UpsertWebhookSubscription(ctx, &sub, time.Hour); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+
+	waitFor(t, 2*time.Second, "the stale pending row swept", func() bool {
+		_, err := st.GetWebhookSubscription(ctx, sub.ID)
+		return errors.Is(err, store.ErrNotFound)
+	})
+	if queue.Exists(sub.StreamID, sub.ID) {
+		t.Fatal("sweep removed the row but left its consumer behind")
+	}
+}

@@ -150,6 +150,17 @@ func (m *Mem) Remove(_ context.Context, streamID, subID string) error {
 	return nil
 }
 
+// Exists reports whether a consumer is provisioned for the
+// subscription — the direct probe the Queue methods cannot give (a
+// missing consumer is indistinguishable from an empty one there:
+// Fetch returns nil, Watermark returns 0).
+func (m *Mem) Exists(streamID, subID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.subs[key(streamID, subID)]
+	return ok
+}
+
 type memDue struct {
 	m               *Mem
 	streamID, subID string

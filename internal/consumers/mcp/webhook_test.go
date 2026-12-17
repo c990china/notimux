@@ -637,7 +637,7 @@ func TestWebhookUnsubscribeStopsDelivery(t *testing.T) {
 		return len(recv.eventPosts()) == 1
 	})
 
-	params := &UnsubscribeEventsParams{Name: "github.webhook", Arguments: pollArgs(streamID), URL: rs.URL}
+	params := &UnsubscribeEventsParams{Name: "github.webhook", Arguments: pollArgs(streamID), Delivery: UnsubscribeDelivery{URL: rs.URL}}
 	if _, err := mcp.CallCustomMethod[*UnsubscribeEventsParams, *UnsubscribeEventsResult](ctx, cs, eventsMethodUnsubscribe, params); err != nil {
 		t.Fatalf("unsubscribe: %v", err)
 	}

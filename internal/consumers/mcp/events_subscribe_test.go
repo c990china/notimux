@@ -102,11 +102,12 @@ func subscribeExpectCode(ctx context.Context, t *testing.T, cs *mcp.ClientSessio
 // state is mutex-guarded: handshakes arrive on a subscribe call's
 // goroutine, deliveries on the engine's.
 type echoReceiver struct {
-	mu            sync.Mutex
-	verifyStatus  int  // 0 = echo the challenge; else respond with this status
-	echoWrong     bool // echo the wrong challenge
-	verifications int
-	events        int
+	mu               sync.Mutex
+	verifyStatus     int           // 0 = echo the challenge; else respond with this status
+	echoWrong        bool          // echo the wrong challenge
+	stallFirstVerify chan struct{} // non-nil: the FIRST handshake parks on it, then answers 503
+	verifications    int
+	events           int
 }
 
 func (r *echoReceiver) handler() http.Handler {
@@ -120,8 +121,20 @@ func (r *echoReceiver) handler() http.Handler {
 		if probe.Type == "verification" {
 			r.mu.Lock()
 			r.verifications++
-			status, wrong := r.verifyStatus, r.echoWrong
+			n := r.verifications
+			gate, status, wrong := r.stallFirstVerify, r.verifyStatus, r.echoWrong
 			r.mu.Unlock()
+			if n == 1 && gate != nil {
+				// Choreography for the retry race: park the first
+				// handshake until the test releases it — with a
+				// backstop, so a failed test can never hang cleanup —
+				// then fail it. Later handshakes behave normally.
+				select {
+				case <-gate:
+				case <-time.After(10 * time.Second):
+				}
+				status = http.StatusServiceUnavailable
+			}
 			if status != 0 {
 				w.WriteHeader(status)
 				return
@@ -457,6 +470,84 @@ func TestSubscribeRefreshKeepsGrantOnFailedHandshake(t *testing.T) {
 	appendEnvelope(t, log, streamID, "evt_after_refresh", time.Now())
 	waitFor(t, 3*time.Second, "delivery after the failed refresh", func() bool {
 		return recv.eventDeliveries() == 2
+	})
+}
+
+// TestSubscribeStaleFirstHandshakeSparesActivatedRow pins the retry
+// race on the first-subscribe failure path: the client's first
+// subscribe parks in its handshake, the client retries, the retry is
+// a refresh that activates the row and provisions its consumer, and
+// only then does the original call's handshake fail. The original must
+// delete only the pending row it minted — the retry's activated grant
+// and its consumer survive.
+func TestSubscribeStaleFirstHandshakeSparesActivatedRow(t *testing.T) {
+	ctx := context.Background()
+	ts, st, log, queue, _ := newWebhookStack(t, true)
+
+	release := make(chan struct{})
+	recv := &echoReceiver{stallFirstVerify: release}
+	rs := httptest.NewTLSServer(recv.handler())
+	t.Cleanup(rs.Close)
+	// Registered after rs so it unwinds the parked handshake BEFORE
+	// rs.Close waits on it; the channel read makes the close
+	// idempotent.
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+
+	acct, streamID, token := streamWithSource(t, st, "github")
+	orig := subscribeClient(ctx, t, ts.URL, token)
+
+	// The original call: a first subscribe (no row at its lookup)
+	// that parks inside its handshake.
+	done := make(chan error, 1)
+	go func() {
+		_, err := mcp.CallCustomMethod[*SubscribeEventsParams, *SubscribeEventsResult](
+			ctx, orig, eventsMethodSubscribe,
+			subscribeParams("github.webhook", streamID, rs.URL, testWhsec(t), nil))
+		done <- err
+	}()
+	waitFor(t, 3*time.Second, "the original's handshake parked", func() bool {
+		return recv.handshakes() == 1
+	})
+
+	// The retry, on its own session: it sees the pending row, so it is
+	// a refresh — its handshake echoes, the row activates, and the
+	// consumer provisions.
+	retry := subscribeClient(ctx, t, ts.URL, token)
+	saved := mustSubscribe(ctx, t, retry, "github.webhook", streamID, rs.URL, testWhsec(t), nil)
+	if !queue.Exists(streamID, saved.ID) {
+		t.Fatal("consumer missing after the retry")
+	}
+
+	// Now the original's handshake fails. Its cleanup must find the
+	// row active and leave it — and the retry's consumer — alone.
+	close(release)
+	err := <-done
+	var wire *jsonrpc.Error
+	if !errors.As(err, &wire) || wire.Code != -32027 {
+		t.Fatalf("original call error = %v, want CallbackEndpointError", err)
+	}
+
+	row, rerr := st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL, "github.webhook", string(pollArgs(streamID)))
+	if rerr != nil {
+		t.Fatalf("the original's late failure deleted the retry's grant: %v", rerr)
+	}
+	if row.ID != saved.ID || row.Status != store.WebhookSubActive {
+		t.Fatalf("row = id %s status %s", row.ID, row.Status)
+	}
+	if !queue.Exists(streamID, saved.ID) {
+		t.Fatal("the original's late failure removed the retry's consumer")
+	}
+
+	// And the grant delivers.
+	appendEnvelope(t, log, streamID, "evt_after_race", time.Now())
+	waitFor(t, 3*time.Second, "delivery after the race", func() bool {
+		return recv.eventDeliveries() == 1
 	})
 }
 

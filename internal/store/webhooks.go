@@ -261,6 +261,27 @@ func (s *Store) DeleteWebhookSubscription(ctx context.Context, id string) error 
 	return nil
 }
 
+// DeleteWebhookSubscriptionIfPending removes a subscription by id only
+// while it is still pending — the row a failed first-subscribe
+// verification minted. The check and the delete are one statement, so
+// a concurrent refresh that activates the row between the caller's
+// handshake and this call cannot lose its grant to it. ErrNotFound
+// when the id is gone or the row is no longer pending — the caller
+// cannot tell the two apart, and must not care.
+func (s *Store) DeleteWebhookSubscriptionIfPending(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM webhook_subscriptions WHERE id = ? AND status = ?`,
+		id, WebhookSubPending,
+	)
+	if err != nil {
+		return fmt.Errorf("store: delete pending webhook subscription: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // DeleteWebhookSubscriptionByKey resolves the identity key and removes
 // it, returning the deleted row — the engine needs its stream and id
 // for queue teardown. ErrNotFound when no subscription matches.

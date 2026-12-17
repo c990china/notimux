@@ -183,12 +183,16 @@ func (e *webhookEngine) pass(ctx context.Context) {
 	// interrupted mid-handshake — provisioning follows verification,
 	// so it has no queue — but the sweep does not assume: it removes
 	// any consumer the row ever had (a no-op when there is none), so
-	// the row and its delivery state always leave together (#11).
+	// the row and its delivery state always leave together (#11). The
+	// delete is conditional for the same reason: a refresh may
+	// activate a row after the list selected it and before the delete
+	// lands — an activated row is a live grant, never a leftover.
 	if stale, err := e.s.opts.Store.ListStalePendingWebhookSubscriptions(ctx, now.Add(-pendingSweepAge)); err == nil {
 		for _, sub := range stale {
-			_ = e.s.opts.Store.DeleteWebhookSubscription(ctx, sub.ID)
-			_ = e.queue.Remove(ctx, sub.StreamID, sub.ID)
-			e.s.opts.Logger.Warn("swept crashed webhook verification", "subscription_id", sub.ID)
+			if derr := e.s.opts.Store.DeleteWebhookSubscriptionIfPending(ctx, sub.ID); derr == nil {
+				_ = e.queue.Remove(ctx, sub.StreamID, sub.ID)
+				e.s.opts.Logger.Warn("swept crashed webhook verification", "subscription_id", sub.ID)
+			}
 		}
 	}
 

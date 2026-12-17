@@ -91,6 +91,43 @@ func TestStalePendingSweepUsesUpdatedNotCreated(t *testing.T) {
 	}
 }
 
+// TestDeleteWebhookSubscriptionIfPending pins the conditional cleanup
+// the first-subscribe failure path depends on: the delete lands only
+// while the row is still pending — a row a concurrent retry's refresh
+// activated is not the failed call's to delete.
+func TestDeleteWebhookSubscriptionIfPending(t *testing.T) {
+	ctx := context.Background()
+	st := testStore(t)
+	acct, err := st.CreateAccount(ctx, "owner")
+	if err != nil {
+		t.Fatalf("account: %v", err)
+	}
+
+	// A pending row: the failed first subscribe's own mint — deleted.
+	pending := newWebhookRow(acct.ID, "sub_pending", WebhookSubPending, time.Now(), time.Now())
+	if err := st.UpsertWebhookSubscription(ctx, &pending, time.Hour); err != nil {
+		t.Fatalf("upsert pending: %v", err)
+	}
+	if err := st.DeleteWebhookSubscriptionIfPending(ctx, pending.ID); err != nil {
+		t.Fatalf("delete pending: %v", err)
+	}
+	if _, err := st.GetWebhookSubscription(ctx, pending.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("pending row survived its own cleanup: %v", err)
+	}
+
+	// An active row: a retry's activated grant — not the caller's.
+	active := newWebhookRow(acct.ID, "sub_active", WebhookSubActive, time.Now(), time.Now())
+	if err := st.UpsertWebhookSubscription(ctx, &active, time.Hour); err != nil {
+		t.Fatalf("upsert active: %v", err)
+	}
+	if err := st.DeleteWebhookSubscriptionIfPending(ctx, active.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("conditional delete touched an active row: %v", err)
+	}
+	if _, err := st.GetWebhookSubscription(ctx, active.ID); err != nil {
+		t.Fatalf("active row did not survive: %v", err)
+	}
+}
+
 func TestWebhookGrantAttributesCreator(t *testing.T) {
 	ctx := context.Background()
 	st := testStore(t)

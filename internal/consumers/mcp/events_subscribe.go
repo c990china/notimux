@@ -299,10 +299,19 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 	if !verified && !refresh {
 		if err := s.verifyCallback(ctx, sub, secret); err != nil {
 			// The spec: a failed verification leaves no subscription
-			// behind — the row this call minted, which never had a
-			// queue. A refresh ran its handshake above and never
-			// reaches this branch.
-			_ = s.opts.Store.DeleteWebhookSubscription(ctx, sub.ID)
+			// behind — the pending row this call minted, and only
+			// while it is STILL pending. Timeout-and-retry is the
+			// normal client pattern: the retry is a refresh that may
+			// have activated this row while our handshake was in
+			// flight, and that grant must survive us. The check and
+			// the delete are one statement, so a concurrent
+			// activation cannot interleave. A delete that lands takes
+			// any consumer with it (teardown order, like the sweep);
+			// one that does not leaves a pending row the sweeper owns
+			// after pendingSweepAge.
+			if derr := s.opts.Store.DeleteWebhookSubscriptionIfPending(ctx, sub.ID); derr == nil {
+				_ = s.opts.Queue.Remove(ctx, sub.StreamID, sub.ID)
+			}
 			return nil, errCallbackEndpoint(callbackReason(err))
 		}
 		if err := s.opts.Store.SetWebhookSubscriptionStatus(ctx, sub.ID, store.WebhookSubActive); err != nil {

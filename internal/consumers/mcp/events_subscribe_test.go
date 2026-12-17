@@ -362,6 +362,27 @@ func TestSubscribeValidationTable(t *testing.T) {
 		stripe := subscribeClient(ctx, t, ts.URL, stripeToken)
 		subscribeExpectCode(ctx, t, stripe, "github.webhook", stripeID, rs.URL, testWhsec(t), nil, -32024)
 	})
+	t.Run("undecodable cursor", func(t *testing.T) {
+		p := subscribeParams("github.webhook", streamID, rs.URL, testWhsec(t), nil)
+		bad := "!!! not a cursor !!!"
+		p.Cursor = &bad
+		_, err := mcp.CallCustomMethod[*SubscribeEventsParams, *SubscribeEventsResult](ctx, cs, eventsMethodSubscribe, p)
+		var wire *jsonrpc.Error
+		if !errors.As(err, &wire) || wire.Code != -32602 {
+			t.Fatalf("undecodable cursor error = %v, want InvalidParams -32602", err)
+		}
+	})
+	t.Run("negative maxAgeMs", func(t *testing.T) {
+		p := subscribeParams("github.webhook", streamID, rs.URL, testWhsec(t), nil)
+		c := encodePollCursor(streamID, 0)
+		negative := int64(-1)
+		p.Cursor, p.MaxAgeMs = &c, &negative
+		_, err := mcp.CallCustomMethod[*SubscribeEventsParams, *SubscribeEventsResult](ctx, cs, eventsMethodSubscribe, p)
+		var wire *jsonrpc.Error
+		if !errors.As(err, &wire) || wire.Code != -32602 {
+			t.Fatalf("negative maxAgeMs error = %v, want InvalidParams -32602", err)
+		}
+	})
 }
 
 func TestSubscribeVerificationFails(t *testing.T) {
@@ -672,8 +693,10 @@ func TestUnsubscribeSpecBody(t *testing.T) {
 
 	// The spec's subscribe body, verbatim in shape (SEP-3415
 	// "Subscribing"): the target nested under delivery, ttlMs a
-	// suggestion. cursor and maxAgeMs ride along unmodeled — tolerated,
-	// not honored (that gap is #9's, not this test's).
+	// suggestion. cursor:null with maxAgeMs is the spec's own
+	// "start from now" combination — the null cursor wins and the
+	// floor is ignored (Cursor Lifecycle), so this body behaves exactly
+	// like one that carried neither field.
 	subscribeBody := fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"events/subscribe","params":{"name":"github.webhook","arguments":{"stream":%q},"delivery":{"mode":"webhook","url":%q,"secret":%q},"cursor":null,"maxAgeMs":300000,"ttlMs":3600000}}`,
 		streamID, rs.URL, testWhsec(t))
 	res := resultOf(postRaw(subscribeBody))
@@ -732,4 +755,264 @@ func TestUnsubscribeSpecBody(t *testing.T) {
 	// drops the unknown field and the request fails loudly naming
 	// delivery.url — not the false NotFound of the empty-key era.
 	expectInvalidParams(postRaw(fmt.Sprintf(`{"jsonrpc":"2.0","id":5,"method":"events/unsubscribe","params":{"name":"github.webhook","arguments":{"stream":%q},"url":%q}}`, streamID, rs.URL)))
+}
+
+// subWithOpts is mustSubscribe with a params mutator — the replay-point
+// tests need the cursor and maxAgeMs fields, which mustSubscribe's
+// signature (pinned by its many callers) does not carry.
+func subWithOpts(ctx context.Context, t *testing.T, cs *mcp.ClientSession, name, stream, url, secret string, opts func(*SubscribeEventsParams)) (*SubscribeEventsResult, error) {
+	t.Helper()
+	params := subscribeParams(name, stream, url, secret, nil)
+	if opts != nil {
+		opts(params)
+	}
+	return mcp.CallCustomMethod[*SubscribeEventsParams, *SubscribeEventsResult](ctx, cs, eventsMethodSubscribe, params)
+}
+
+// TestSubscribeReplayFromCursor is #9's restart loop: a client that
+// persisted the response cursor and returns after an unsubscribe cycle
+// replays from that cursor — the retained window is not lost to the
+// tail. The response answers truncated:false (delivery starts exactly
+// where the client sent it) and the replayed events redeliver, the
+// dedupe-by-eventId price at-least-once already charges.
+func TestSubscribeReplayFromCursor(t *testing.T) {
+	ctx := context.Background()
+	ts, st, log, _, _ := newWebhookStack(t, true)
+
+	recv := newDeliveryReceiver()
+	rs := httptest.NewTLSServer(recv)
+	t.Cleanup(rs.Close)
+
+	secretString := testWhsec(t)
+	_, streamID, token := streamWithSource(t, st, "github")
+	cs := subscribeClient(ctx, t, ts.URL, token)
+
+	// The first grant, from an empty stream: its watermark (0) is what
+	// the client persists.
+	first := mustSubscribe(ctx, t, cs, "github.webhook", streamID, rs.URL, secretString, nil)
+	cursorSeq, err := decodePollCursor(first.Cursor, streamID)
+	if err != nil || cursorSeq != 0 {
+		t.Fatalf("first cursor = seq %d (%v), want 0", cursorSeq, err)
+	}
+
+	appendEnvelope(t, log, streamID, "evt_a", time.Now())
+	appendEnvelope(t, log, streamID, "evt_b", time.Now())
+	waitFor(t, 3*time.Second, "both deliveries under the first grant", func() bool {
+		return recv.attemptsFor("evt_a") == 1 && recv.attemptsFor("evt_b") == 1
+	})
+
+	// The restart: unsubscribe, an event lands while nobody listens,
+	// then the client comes back at its persisted cursor.
+	if _, err := mcp.CallCustomMethod[*UnsubscribeEventsParams, *UnsubscribeEventsResult](ctx, cs, eventsMethodUnsubscribe,
+		&UnsubscribeEventsParams{Name: "github.webhook", Arguments: pollArgs(streamID), Delivery: UnsubscribeDelivery{URL: rs.URL}}); err != nil {
+		t.Fatalf("unsubscribe: %v", err)
+	}
+	appendEnvelope(t, log, streamID, "evt_c", time.Now())
+
+	res, err := subWithOpts(ctx, t, cs, "github.webhook", streamID, rs.URL, secretString, func(p *SubscribeEventsParams) {
+		c := first.Cursor
+		p.Cursor = &c
+	})
+	if err != nil {
+		t.Fatalf("re-subscribe with cursor: %v", err)
+	}
+	if res.ID != first.ID {
+		t.Fatalf("re-subscribe id = %q, want the same deterministic id %q", res.ID, first.ID)
+	}
+	if res.Truncated {
+		t.Fatal("replay from the persisted cursor is not truncated — delivery starts exactly there")
+	}
+	if seq, derr := decodePollCursor(res.Cursor, streamID); derr != nil || seq != cursorSeq {
+		t.Fatalf("response cursor = seq %d (%v), want %d — the replay start", seq, derr, cursorSeq)
+	}
+
+	// The replay: everything after the cursor. evt_a and evt_b
+	// redeliver (the receiver dedupes by eventId), evt_c arrives for
+	// the first time.
+	waitFor(t, 3*time.Second, "the replayed window", func() bool {
+		return recv.attemptsFor("evt_a") == 2 && recv.attemptsFor("evt_b") == 2 && recv.attemptsFor("evt_c") == 1
+	})
+}
+
+// TestSubscribeCursorRetentionTruncated: a cursor that precedes what
+// is still retained clamps forward to the oldest retained position and
+// says so — truncated is the receipt, the spec's Gaps semantics on the
+// replay path.
+func TestSubscribeCursorRetentionTruncated(t *testing.T) {
+	ctx := context.Background()
+	ts, st, log, _, _ := newWebhookStack(t, true)
+
+	recv := newDeliveryReceiver()
+	rs := httptest.NewTLSServer(recv)
+	t.Cleanup(rs.Close)
+
+	secretString := testWhsec(t)
+	_, streamID, token := streamWithSource(t, st, "github")
+	cs := subscribeClient(ctx, t, ts.URL, token)
+
+	appendEnvelope(t, log, streamID, "evt_evicted1", time.Now())
+	appendEnvelope(t, log, streamID, "evt_evicted2", time.Now())
+	appendEnvelope(t, log, streamID, "evt_kept", time.Now())
+	log.DropBefore(streamID, 3) // retention took the first two positions
+
+	res, err := subWithOpts(ctx, t, cs, "github.webhook", streamID, rs.URL, secretString, func(p *SubscribeEventsParams) {
+		c := encodePollCursor(streamID, 0)
+		p.Cursor = &c
+	})
+	if err != nil {
+		t.Fatalf("subscribe below retained history: %v", err)
+	}
+	if !res.Truncated {
+		t.Fatal("a cursor below retained history must answer truncated")
+	}
+	if seq, derr := decodePollCursor(res.Cursor, streamID); derr != nil || seq != 2 {
+		t.Fatalf("response cursor = seq %d (%v), want 2 — delivery resumes at the oldest retained", seq, derr)
+	}
+
+	waitFor(t, 3*time.Second, "the retained tail delivered", func() bool {
+		return recv.attemptsFor("evt_kept") == 1
+	})
+	if recv.attemptsFor("evt_evicted1") != 0 || recv.attemptsFor("evt_evicted2") != 0 {
+		t.Fatal("evicted positions were replayed")
+	}
+}
+
+// TestSubscribeCursorMaxAgeFloor: maxAgeMs bounds the replay window —
+// a cursor asking for the full history alongside a five-minute floor
+// skips everything older, truncated the receipt, and the replay
+// carries only what is recent.
+func TestSubscribeCursorMaxAgeFloor(t *testing.T) {
+	ctx := context.Background()
+	ts, st, log, _, _ := newWebhookStack(t, true)
+
+	recv := newDeliveryReceiver()
+	rs := httptest.NewTLSServer(recv)
+	t.Cleanup(rs.Close)
+
+	secretString := testWhsec(t)
+	_, streamID, token := streamWithSource(t, st, "github")
+	cs := subscribeClient(ctx, t, ts.URL, token)
+
+	appendEnvelope(t, log, streamID, "evt_stale", time.Now().Add(-10*time.Minute))
+	appendEnvelope(t, log, streamID, "evt_fresh", time.Now())
+
+	var maxAge int64 = 5 * 60 * 1000
+	res, err := subWithOpts(ctx, t, cs, "github.webhook", streamID, rs.URL, secretString, func(p *SubscribeEventsParams) {
+		c := encodePollCursor(streamID, 0)
+		p.Cursor, p.MaxAgeMs = &c, &maxAge
+	})
+	if err != nil {
+		t.Fatalf("subscribe with a maxAgeMs floor: %v", err)
+	}
+	if !res.Truncated {
+		t.Fatal("the floor skipped retained events — truncated is the receipt")
+	}
+	if seq, derr := decodePollCursor(res.Cursor, streamID); derr != nil || seq != 1 {
+		t.Fatalf("response cursor = seq %d (%v), want 1 — delivery starts at the fresh event", seq, derr)
+	}
+
+	waitFor(t, 3*time.Second, "the recent event replayed", func() bool {
+		return recv.attemptsFor("evt_fresh") == 1
+	})
+	if recv.attemptsFor("evt_stale") != 0 {
+		t.Fatal("the stale event was replayed past the maxAgeMs floor")
+	}
+}
+
+// TestSubscribeCursorRefreshTruncated: a refresh supplies a cursor the
+// live consumer has already moved past. The seam contract keeps the
+// consumer's truth (a refresh never rewinds — nothing replays), and
+// the response answers truncated: delivery starts later than the
+// client sent. A cursor at the consumer's own watermark is not
+// truncated.
+func TestSubscribeCursorRefreshTruncated(t *testing.T) {
+	ctx := context.Background()
+	ts, st, log, _, _ := newWebhookStack(t, true)
+
+	recv := newDeliveryReceiver()
+	rs := httptest.NewTLSServer(recv)
+	t.Cleanup(rs.Close)
+
+	secretString := testWhsec(t)
+	_, streamID, token := streamWithSource(t, st, "github")
+	cs := subscribeClient(ctx, t, ts.URL, token)
+	mustSubscribe(ctx, t, cs, "github.webhook", streamID, rs.URL, secretString, nil)
+
+	appendEnvelope(t, log, streamID, "evt_one", time.Now())
+	appendEnvelope(t, log, streamID, "evt_two", time.Now())
+	waitFor(t, 3*time.Second, "both settled under the live grant", func() bool {
+		return recv.attemptsFor("evt_one") == 1 && recv.attemptsFor("evt_two") == 1
+	})
+
+	// A stale persisted cursor (0) on the live grant: the consumer's
+	// floor (2) already sits past it — no rewind, truncated the
+	// receipt.
+	stale, err := subWithOpts(ctx, t, cs, "github.webhook", streamID, rs.URL, secretString, func(p *SubscribeEventsParams) {
+		c := encodePollCursor(streamID, 0)
+		p.Cursor = &c
+	})
+	if err != nil {
+		t.Fatalf("refresh with a stale cursor: %v", err)
+	}
+	if !stale.Truncated {
+		t.Fatal("a cursor the consumer already passed must answer truncated")
+	}
+	if seq, derr := decodePollCursor(stale.Cursor, streamID); derr != nil || seq != 2 {
+		t.Fatalf("refresh cursor = seq %d (%v), want 2 — the consumer's truth", seq, derr)
+	}
+
+	// A cursor at the consumer's own watermark: honored exactly.
+	atFloor, err := subWithOpts(ctx, t, cs, "github.webhook", streamID, rs.URL, secretString, func(p *SubscribeEventsParams) {
+		c := encodePollCursor(streamID, 2)
+		p.Cursor = &c
+	})
+	if err != nil {
+		t.Fatalf("refresh at the watermark: %v", err)
+	}
+	if atFloor.Truncated {
+		t.Fatal("a cursor at the watermark is not truncated")
+	}
+
+	// Nothing replayed in either case — the grant never rewinds.
+	time.Sleep(150 * time.Millisecond)
+	if recv.attemptsFor("evt_one") != 1 || recv.attemptsFor("evt_two") != 1 {
+		t.Fatal("the live consumer rewound for a supplied cursor")
+	}
+}
+
+// TestSubscribeCursorBeyondTail: positions restart at 1 after a
+// stream delete and recreate (the Log contract), so a persisted cursor
+// can name a position that no longer exists. The replay point clamps
+// to the tail — start from now — and is NOT truncated: delivery
+// starting earlier than the client asked is redundancy, not loss.
+func TestSubscribeCursorBeyondTail(t *testing.T) {
+	ctx := context.Background()
+	ts, st, log, _, _ := newWebhookStack(t, true)
+
+	recv := newDeliveryReceiver()
+	rs := httptest.NewTLSServer(recv)
+	t.Cleanup(rs.Close)
+
+	secretString := testWhsec(t)
+	_, streamID, token := streamWithSource(t, st, "github")
+	cs := subscribeClient(ctx, t, ts.URL, token)
+
+	res, err := subWithOpts(ctx, t, cs, "github.webhook", streamID, rs.URL, secretString, func(p *SubscribeEventsParams) {
+		c := encodePollCursor(streamID, 1000) // the previous life's tail
+		p.Cursor = &c
+	})
+	if err != nil {
+		t.Fatalf("subscribe beyond the tail: %v", err)
+	}
+	if res.Truncated {
+		t.Fatal("a beyond-tail cursor is redundancy, not truncation")
+	}
+	if seq, derr := decodePollCursor(res.Cursor, streamID); derr != nil || seq != 0 {
+		t.Fatalf("response cursor = seq %d (%v), want 0 — the empty tail it clamped to", seq, derr)
+	}
+
+	appendEnvelope(t, log, streamID, "evt_new_life", time.Now())
+	waitFor(t, 3*time.Second, "delivery from the clamped start", func() bool {
+		return recv.attemptsFor("evt_new_life") == 1
+	})
 }

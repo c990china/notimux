@@ -124,6 +124,22 @@ func (m *Mem) OldestSeq(_ context.Context, streamID string) (int64, bool, error)
 	return envs[0].Seq, true, nil
 }
 
+// FirstSeqNotBefore implements core.Log: a scan for the oldest
+// retained envelope with ReceivedAt at or after notBefore — exact,
+// since the twin reads the envelope's own clock. The bus resolves
+// against the broker's store clock instead (see Bus.FirstSeqNotBefore
+// for why both are within the contract).
+func (m *Mem) FirstSeqNotBefore(_ context.Context, streamID string, notBefore time.Time) (int64, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, env := range m.streams[streamID] {
+		if !env.ReceivedAt.Before(notBefore) {
+			return env.Seq, true, nil
+		}
+	}
+	return 0, false, nil
+}
+
 func (m *Mem) Tail(_ context.Context, streamID string) (int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -178,13 +178,21 @@ func (e *webhookEngine) run(ctx context.Context) {
 func (e *webhookEngine) pass(ctx context.Context) {
 	now := time.Now()
 
-	// Crash leftovers: a pending row older than the handshake window
-	// never had a queue provisioned (provisioning follows
-	// verification), so deleting the row is the whole cleanup.
+	// Crash leftovers: a pending row older than the handshake window.
+	// Under the subscribe flow a pending row is a first subscribe
+	// interrupted mid-handshake — provisioning follows verification,
+	// so it has no queue — but the sweep does not assume: it removes
+	// any consumer the row ever had (a no-op when there is none), so
+	// the row and its delivery state always leave together (#11). The
+	// delete is conditional for the same reason: a refresh may
+	// activate a row after the list selected it and before the delete
+	// lands — an activated row is a live grant, never a leftover.
 	if stale, err := e.s.opts.Store.ListStalePendingWebhookSubscriptions(ctx, now.Add(-pendingSweepAge)); err == nil {
 		for _, sub := range stale {
-			_ = e.s.opts.Store.DeleteWebhookSubscription(ctx, sub.ID)
-			e.s.opts.Logger.Warn("swept crashed webhook verification", "subscription_id", sub.ID)
+			if derr := e.s.opts.Store.DeleteWebhookSubscriptionIfPending(ctx, sub.ID); derr == nil {
+				_ = e.queue.Remove(ctx, sub.StreamID, sub.ID)
+				e.s.opts.Logger.Warn("swept crashed webhook verification", "subscription_id", sub.ID)
+			}
 		}
 	}
 

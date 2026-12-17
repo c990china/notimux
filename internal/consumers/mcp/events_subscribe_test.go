@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -96,12 +97,17 @@ func subscribeExpectCode(ctx context.Context, t *testing.T, cs *mcp.ClientSessio
 	}
 }
 
-// echoReceiver answers verification handshakes faithfully and counts
-// how many it saw.
+// echoReceiver answers verification handshakes faithfully, counts
+// how many it saw, and counts the event deliveries through them. All
+// state is mutex-guarded: handshakes arrive on a subscribe call's
+// goroutine, deliveries on the engine's.
 type echoReceiver struct {
-	verifyStatus  int  // 0 = echo the challenge; else respond with this status
-	echoWrong     bool // echo the wrong challenge
-	verifications int
+	mu               sync.Mutex
+	verifyStatus     int           // 0 = echo the challenge; else respond with this status
+	echoWrong        bool          // echo the wrong challenge
+	stallFirstVerify chan struct{} // non-nil: the FIRST handshake parks on it, then answers 503
+	verifications    int
+	events           int
 }
 
 func (r *echoReceiver) handler() http.Handler {
@@ -113,21 +119,58 @@ func (r *echoReceiver) handler() http.Handler {
 		}
 		_ = json.Unmarshal(body, &probe)
 		if probe.Type == "verification" {
+			r.mu.Lock()
 			r.verifications++
-			if r.verifyStatus != 0 {
-				w.WriteHeader(r.verifyStatus)
+			n := r.verifications
+			gate, status, wrong := r.stallFirstVerify, r.verifyStatus, r.echoWrong
+			r.mu.Unlock()
+			if n == 1 && gate != nil {
+				// Choreography for the retry race: park the first
+				// handshake until the test releases it — with a
+				// backstop, so a failed test can never hang cleanup —
+				// then fail it. Later handshakes behave normally.
+				select {
+				case <-gate:
+				case <-time.After(10 * time.Second):
+				}
+				status = http.StatusServiceUnavailable
+			}
+			if status != 0 {
+				w.WriteHeader(status)
 				return
 			}
 			ch := probe.Challenge
-			if r.echoWrong {
+			if wrong {
 				ch = "not-" + ch
 			}
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(ch))
 			return
 		}
+		r.mu.Lock()
+		r.events++
+		r.mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 	})
+}
+
+// failVerifications makes handshakes answer with status from now on.
+func (r *echoReceiver) failVerifications(status int) {
+	r.mu.Lock()
+	r.verifyStatus = status
+	r.mu.Unlock()
+}
+
+func (r *echoReceiver) handshakes() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.verifications
+}
+
+func (r *echoReceiver) eventDeliveries() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.events
 }
 
 func TestSubscribeHappyPath(t *testing.T) {
@@ -168,8 +211,8 @@ func TestSubscribeHappyPath(t *testing.T) {
 	if res.Truncated {
 		t.Fatal("fresh grant must not be truncated")
 	}
-	if recv.verifications != 1 {
-		t.Fatalf("handshakes = %d, want 1", recv.verifications)
+	if recv.handshakes() != 1 {
+		t.Fatalf("handshakes = %d, want 1", recv.handshakes())
 	}
 
 	sub, err := st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL, "github.webhook", string(pollArgs(streamID)))
@@ -236,8 +279,8 @@ func TestSubscribeIdempotentKey(t *testing.T) {
 	}
 	// The per-(principal, url) cache: the second subscribe skipped the
 	// handshake.
-	if recv.verifications != 1 {
-		t.Fatalf("handshakes = %d, want 1 (cached verification)", recv.verifications)
+	if recv.handshakes() != 1 {
+		t.Fatalf("handshakes = %d, want 1 (cached verification)", recv.handshakes())
 	}
 }
 
@@ -356,6 +399,156 @@ func TestSubscribeChallengeMismatch(t *testing.T) {
 	if !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("registry row survived a mismatched challenge: %v", err)
 	}
+}
+
+// TestSubscribeRefreshKeepsGrantOnFailedHandshake pins #11: a refresh
+// of a live grant after the verification cache lapses re-proves the
+// endpoint, and a failed handshake must not destroy what it found.
+// The row and its consumer survive on the grant's own terms — the
+// refresh's new secret and TTL apply only on success — and delivery
+// never pauses.
+func TestSubscribeRefreshKeepsGrantOnFailedHandshake(t *testing.T) {
+	ctx := context.Background()
+	ts, st, log, queue, _ := newWebhookStack(t, true)
+
+	recv := &echoReceiver{}
+	rs := httptest.NewTLSServer(recv.handler())
+	t.Cleanup(rs.Close)
+
+	acct, streamID, token := streamWithSource(t, st, "github")
+	cs := subscribeClient(ctx, t, ts.URL, token)
+
+	first := mustSubscribe(ctx, t, cs, "github.webhook", streamID, rs.URL, testWhsec(t), nil)
+	if !queue.Exists(streamID, first.ID) {
+		t.Fatal("consumer missing after the first subscribe")
+	}
+
+	// The grant is live and delivering.
+	appendEnvelope(t, log, streamID, "evt_live", time.Now())
+	waitFor(t, 3*time.Second, "delivery before the refresh", func() bool {
+		return recv.eventDeliveries() == 1
+	})
+	row, err := st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL, "github.webhook", string(pollArgs(streamID)))
+	if err != nil {
+		t.Fatalf("row: %v", err)
+	}
+
+	// A day past the cache: the refresh must re-run the handshake.
+	if err := st.MarkWebhookVerified(ctx, acct.ID, rs.URL, time.Now().Add(-25*time.Hour)); err != nil {
+		t.Fatalf("lapse the verification cache: %v", err)
+	}
+
+	// The endpoint now refuses handshakes. The refresh carries a new
+	// secret and a longer TTL — neither may take effect.
+	recv.failVerifications(http.StatusServiceUnavailable)
+	longer := int64(30 * 24 * 3600 * 1000)
+	subscribeExpectCode(ctx, t, cs, "github.webhook", streamID, rs.URL, testWhsec(t), &longer, -32027, "callback rejected")
+	if recv.handshakes() != 2 {
+		t.Fatalf("handshakes = %d, want 2 (original + failed refresh)", recv.handshakes())
+	}
+
+	// The row survives on its own terms: same id, still active, the
+	// failed refresh's secret and TTL never applied.
+	after, err := st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL, "github.webhook", string(pollArgs(streamID)))
+	if err != nil {
+		t.Fatalf("a failed refresh deleted the live row: %v", err)
+	}
+	if after.ID != first.ID || after.Status != store.WebhookSubActive {
+		t.Fatalf("row = id %s status %s", after.ID, after.Status)
+	}
+	if after.Secret != row.Secret {
+		t.Fatal("a failed refresh replaced the secret")
+	}
+	if !after.ExpiresAt.Equal(row.ExpiresAt) {
+		t.Fatalf("a failed refresh moved the expiry: %v vs %v", after.ExpiresAt, row.ExpiresAt)
+	}
+	if !queue.Exists(streamID, first.ID) {
+		t.Fatal("a failed refresh removed the consumer")
+	}
+
+	// And the grant kept delivering throughout.
+	appendEnvelope(t, log, streamID, "evt_after_refresh", time.Now())
+	waitFor(t, 3*time.Second, "delivery after the failed refresh", func() bool {
+		return recv.eventDeliveries() == 2
+	})
+}
+
+// TestSubscribeStaleFirstHandshakeSparesActivatedRow pins the retry
+// race on the first-subscribe failure path: the client's first
+// subscribe parks in its handshake, the client retries, the retry is
+// a refresh that activates the row and provisions its consumer, and
+// only then does the original call's handshake fail. The original must
+// delete only the pending row it minted — the retry's activated grant
+// and its consumer survive.
+func TestSubscribeStaleFirstHandshakeSparesActivatedRow(t *testing.T) {
+	ctx := context.Background()
+	ts, st, log, queue, _ := newWebhookStack(t, true)
+
+	release := make(chan struct{})
+	recv := &echoReceiver{stallFirstVerify: release}
+	rs := httptest.NewTLSServer(recv.handler())
+	t.Cleanup(rs.Close)
+	// Registered after rs so it unwinds the parked handshake BEFORE
+	// rs.Close waits on it; the channel read makes the close
+	// idempotent.
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+
+	acct, streamID, token := streamWithSource(t, st, "github")
+	orig := subscribeClient(ctx, t, ts.URL, token)
+
+	// The original call: a first subscribe (no row at its lookup)
+	// that parks inside its handshake.
+	done := make(chan error, 1)
+	go func() {
+		_, err := mcp.CallCustomMethod[*SubscribeEventsParams, *SubscribeEventsResult](
+			ctx, orig, eventsMethodSubscribe,
+			subscribeParams("github.webhook", streamID, rs.URL, testWhsec(t), nil))
+		done <- err
+	}()
+	waitFor(t, 3*time.Second, "the original's handshake parked", func() bool {
+		return recv.handshakes() == 1
+	})
+
+	// The retry, on its own session: it sees the pending row, so it is
+	// a refresh — its handshake echoes, the row activates, and the
+	// consumer provisions.
+	retry := subscribeClient(ctx, t, ts.URL, token)
+	saved := mustSubscribe(ctx, t, retry, "github.webhook", streamID, rs.URL, testWhsec(t), nil)
+	if !queue.Exists(streamID, saved.ID) {
+		t.Fatal("consumer missing after the retry")
+	}
+
+	// Now the original's handshake fails. Its cleanup must find the
+	// row active and leave it — and the retry's consumer — alone.
+	close(release)
+	err := <-done
+	var wire *jsonrpc.Error
+	if !errors.As(err, &wire) || wire.Code != -32027 {
+		t.Fatalf("original call error = %v, want CallbackEndpointError", err)
+	}
+
+	row, rerr := st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL, "github.webhook", string(pollArgs(streamID)))
+	if rerr != nil {
+		t.Fatalf("the original's late failure deleted the retry's grant: %v", rerr)
+	}
+	if row.ID != saved.ID || row.Status != store.WebhookSubActive {
+		t.Fatalf("row = id %s status %s", row.ID, row.Status)
+	}
+	if !queue.Exists(streamID, saved.ID) {
+		t.Fatal("the original's late failure removed the retry's consumer")
+	}
+
+	// And the grant delivers.
+	appendEnvelope(t, log, streamID, "evt_after_race", time.Now())
+	waitFor(t, 3*time.Second, "delivery after the race", func() bool {
+		return recv.eventDeliveries() == 1
+	})
 }
 
 func TestSubscribeBlockedBySSRFGuard(t *testing.T) {

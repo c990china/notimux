@@ -234,9 +234,28 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 	if err != nil {
 		return nil, errInternal("verification cache unavailable")
 	}
-	status := store.WebhookSubPending
-	if verified {
-		status = store.WebhookSubActive
+	// A row already living under this identity key makes the call a
+	// refresh, and that changes what a failed handshake may destroy.
+	// The spec's rule — a failed verification leaves no subscription
+	// behind — governs the row a FIRST subscribe mints (which never
+	// had a queue: provisioning follows verification). A refresh
+	// addresses a live grant whose consumer exists, so it verifies
+	// FIRST and writes nothing on failure: the grant keeps delivering
+	// on its existing terms and the client retries (#11 — flipping a
+	// live row to pending paused its deliveries, and a failed or
+	// crashed handshake deleted the row and stranded the consumer).
+	_, kerr := s.opts.Store.GetWebhookSubscriptionByKey(ctx, owner.ID, params.Delivery.URL, et.Name, canon)
+	if kerr != nil && !errors.Is(kerr, store.ErrNotFound) {
+		return nil, errInternal("subscription store unavailable")
+	}
+	refresh := kerr == nil
+
+	// Status on arrival: a cache-covered call is active either way;
+	// only a first subscribe that must still prove its endpoint is
+	// pending.
+	status := store.WebhookSubActive
+	if !verified && !refresh {
+		status = store.WebhookSubPending
 	}
 
 	// Idempotent upsert: the identity key survives (the id is derived,
@@ -257,6 +276,19 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 		UpdatedAt:      now,
 		CreatedByToken: tokenID,
 	}
+
+	// A refresh with a lapsed cache re-proves the endpoint BEFORE any
+	// store write — the handshake signs under the caller's new secret
+	// and the derived id, which is the id the row already carries, so
+	// it needs no upsert to have run. A failure returns with the
+	// existing grant untouched; the new secret and TTL apply only on
+	// success.
+	if !verified && refresh {
+		if err := s.verifyCallback(ctx, sub, secret); err != nil {
+			return nil, errCallbackEndpoint(callbackReason(err))
+		}
+	}
+
 	if err := s.opts.Store.UpsertWebhookSubscription(ctx, &sub, secretRotationGrace); err != nil {
 		if errors.Is(err, store.ErrCreatorRevoked) {
 			return nil, errForbidden("access revoked")
@@ -264,11 +296,22 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 		return nil, errInternal("subscription store unavailable")
 	}
 
-	if !verified {
+	if !verified && !refresh {
 		if err := s.verifyCallback(ctx, sub, secret); err != nil {
 			// The spec: a failed verification leaves no subscription
-			// behind.
-			_ = s.opts.Store.DeleteWebhookSubscription(ctx, sub.ID)
+			// behind — the pending row this call minted, and only
+			// while it is STILL pending. Timeout-and-retry is the
+			// normal client pattern: the retry is a refresh that may
+			// have activated this row while our handshake was in
+			// flight, and that grant must survive us. The check and
+			// the delete are one statement, so a concurrent
+			// activation cannot interleave. A delete that lands takes
+			// any consumer with it (teardown order, like the sweep);
+			// one that does not leaves a pending row the sweeper owns
+			// after pendingSweepAge.
+			if derr := s.opts.Store.DeleteWebhookSubscriptionIfPending(ctx, sub.ID); derr == nil {
+				_ = s.opts.Queue.Remove(ctx, sub.StreamID, sub.ID)
+			}
 			return nil, errCallbackEndpoint(callbackReason(err))
 		}
 		if err := s.opts.Store.SetWebhookSubscriptionStatus(ctx, sub.ID, store.WebhookSubActive); err != nil {

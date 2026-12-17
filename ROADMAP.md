@@ -315,7 +315,13 @@ reference for ambiguous corners.
   rows are GC'd only after a 24h grace past `refreshBefore`. Rotation
   dual-signs: a refresh's new secret keeps the previous one valid for
   a short window so in-flight deliveries verify under either.
-  Unsubscribe answers an empty result.
+  Unsubscribe resolves the same key through `{name, arguments,
+  delivery:{url}}` and answers an empty result — the url nests like
+  subscribe's (#12: the M6-guessed top-level `url` was never the
+  suite's body, so a conformant client read as an empty url, got
+  `NotFound`, and the grant kept delivering until TTL; the top-level
+  form is not accepted — never documented, never exercised — and a
+  missing url is `InvalidParams`).
 - **Delivery credentials are consumer-owned**: the MCP consumer's
   subscription registry holds the per-subscription `whsec_` secrets and the
   subscription key `(principal, url, name, arguments)`; nothing else in the

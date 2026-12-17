@@ -3,7 +3,9 @@ package store
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -117,4 +119,23 @@ func openConfig(gcm cipher.AEAD, stored string) ([]byte, error) {
 		return nil, fmt.Errorf("store: decrypt config: %w", err)
 	}
 	return plaintext, nil
+}
+
+// secretFingerprint derives the deterministic equality token for a
+// plaintext webhook secret — the rotation detector. The seal cannot
+// serve: sealConfig's random GCM nonce makes two seals of one secret
+// differ, so a ciphertext comparison reads every upsert as a rotation
+// and wipes prev_secret mid-grace (issue #10). An unkeyed digest is not
+// an option either: the secret is consumer-chosen and may be weak, so
+// the token is an HMAC under the store's key — a DB-only attacker learns
+// nothing. Without a key the secret is already stored in cleartext, so
+// the plaintext itself is the token and comparisons behave as they
+// always did.
+func (s *Store) secretFingerprint(secret string) string {
+	if s.gcm == nil {
+		return secret
+	}
+	mac := hmac.New(sha256.New, s.macKey)
+	mac.Write([]byte(secret))
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
 }

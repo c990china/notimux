@@ -32,11 +32,23 @@ import (
 // engine running until the test ends. Returns the queue for teardown
 // assertions and the Server for direct poking.
 func newWebhookStack(t *testing.T, relaxGuard bool) (*httptest.Server, *store.Store, *logtest.Mem, *memtest.Mem, *Server) {
+	return newWebhookStackWithKey(t, relaxGuard, nil)
+}
+
+// newWebhookStackWithKey is newWebhookStack with secret-at-rest
+// encryption enabled when key is non-nil — the production store
+// configuration, which rotation tests must not skip: the sealed path is
+// where a ciphertext comparison silently wiped the grace (issue #10).
+func newWebhookStackWithKey(t *testing.T, relaxGuard bool, key []byte) (*httptest.Server, *store.Store, *logtest.Mem, *memtest.Mem, *Server) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	st, err := store.OpenSQLite(ctx, t.TempDir()+"/test.db")
+	var storeOpts []store.Option
+	if key != nil {
+		storeOpts = append(storeOpts, store.WithSecretKey(key))
+	}
+	st, err := store.OpenSQLite(ctx, t.TempDir()+"/test.db", storeOpts...)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -910,6 +922,75 @@ func TestWebhookRotationDualSigns(t *testing.T) {
 	}
 	if !matched["old"] || !matched["new"] {
 		t.Fatalf("dual signature did not cover both secrets: %v", matched)
+	}
+}
+
+// coveredSecrets re-computes each secret's v1 signature over the POST
+// exactly as a receiver would (SEP-3415: HMAC over id.timestamp.body)
+// and reports which named secrets the delivery's webhook-signature
+// covers.
+func coveredSecrets(post receivedPost, secrets map[string]string) map[string]bool {
+	matched := map[string]bool{}
+	for name, secret := range secrets {
+		raw, err := delivery.DecodeSecret(secret)
+		if err != nil {
+			continue
+		}
+		mac := hmac.New(sha256.New, raw)
+		mac.Write([]byte(post.ID + "." + post.TS + "."))
+		mac.Write(post.Body)
+		want := "v1," + base64.StdEncoding.EncodeToString(mac.Sum(nil))
+		for _, field := range strings.Fields(post.Sig) {
+			if field == want {
+				matched[name] = true
+			}
+		}
+	}
+	return matched
+}
+
+// TestWebhookSameSecretRefreshKeepsDualSigns pins issue #10 on the
+// production path: the store seals secrets at rest, sealConfig's random
+// GCM nonce makes two seals of one secret differ, and the upsert's
+// same-secret branch therefore read a re-subscribe — an RPC retry after
+// a lost response, or a plain TTL refresh — as another rotation,
+// wiping prev_secret mid-grace. After the retry, deliveries must still
+// dual-sign with the replaced secret for the grace hour.
+func TestWebhookSameSecretRefreshKeepsDualSigns(t *testing.T) {
+	ctx := context.Background()
+	ts, st, log, _, _ := newWebhookStackWithKey(t, true, make([]byte, 32))
+
+	recv := newDeliveryReceiver()
+	rs := httptest.NewTLSServer(recv)
+	t.Cleanup(rs.Close)
+
+	oldSecret := testWhsec(t)
+	newSecret := testWhsec(t)
+	_, streamID, token := streamWithSource(t, st, "github")
+	cs := subscribeClient(ctx, t, ts.URL, token)
+
+	mustSubscribe(ctx, t, cs, "github.webhook", streamID, rs.URL, oldSecret, nil)
+	mustSubscribe(ctx, t, cs, "github.webhook", streamID, rs.URL, newSecret, nil) // rotate
+	// The retry: the same new secret again, inside the grace hour.
+	mustSubscribe(ctx, t, cs, "github.webhook", streamID, rs.URL, newSecret, nil)
+
+	appendEnvelope(t, log, streamID, "evt_after_retry", time.Now())
+	waitFor(t, 3*time.Second, "delivery after the retry", func() bool {
+		return recv.attemptsFor("evt_after_retry") == 1
+	})
+
+	var post receivedPost
+	for _, p := range recv.eventPosts() {
+		if p.Key == "evt_after_retry" {
+			post = p
+			break
+		}
+	}
+	if post.ID == "" {
+		t.Fatal("no delivery recorded for evt_after_retry")
+	}
+	if got := coveredSecrets(post, map[string]string{"old": oldSecret, "new": newSecret}); !got["old"] || !got["new"] {
+		t.Fatalf("post-retry delivery lost the rotation grace: covered=%v sig=%q", got, post.Sig)
 	}
 }
 

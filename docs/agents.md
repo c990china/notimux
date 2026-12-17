@@ -134,6 +134,11 @@ receipt; recreate the stream, then the automation.
 - `deliveryStatus.lastError` is categorical (`connection_refused`,
   `timeout`, `tls_error`, `http_4xx`, `http_5xx`) — never raw endpoint
   responses.
+- A failed verification handshake answers `CallbackEndpointError`
+  (`-32027`) with a `data.reason` from the same enum — a challenge
+  mismatch is `challenge_failed`; blocked and unresolvable addresses
+  are deliberately indistinguishable (both `connection_refused`), so
+  a callback URL cannot be used to probe how a name resolves.
 
 ## Revoking a token
 

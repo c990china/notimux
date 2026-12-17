@@ -326,7 +326,12 @@ reference for ambiguous corners.
   floor advances past the position it will never deliver.
   `deliveryStatus.lastError` is from the spec's enum
   (`connection_refused`, `timeout`, `tls_error`, `http_4xx`,
-  `http_5xx`, `challenge_failed`) — never raw endpoint responses.
+  `http_5xx`, `challenge_failed`) — never raw endpoint responses —
+  and so is the handshake failure's `CallbackEndpointError.data.reason`
+  (#15: the free-form reasons leaked a resolution oracle — blocked vs
+  unresolvable told a caller how its name sat against the
+  special-purpose ranges — and folded timeout/TLS/5xx answers into
+  one unreachable string; the enum is closed on both surfaces now).
   Expiry is a lapsed lease, not deletion: the engine suspends an
   expired subscription (pending intact) and a refresh reactivates it;
   rows are GC'd only after a 24h grace past `refreshBefore`. Rotation

@@ -3,11 +3,13 @@ package mcp
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -18,6 +20,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/typograph/notimux/internal/delivery"
 	"github.com/typograph/notimux/internal/store"
 )
 
@@ -396,7 +399,7 @@ func TestSubscribeVerificationFails(t *testing.T) {
 	acct, streamID, token := streamWithSource(t, st, "github")
 	cs := subscribeClient(ctx, t, ts.URL, token)
 
-	subscribeExpectCode(ctx, t, cs, "github.webhook", streamID, rs.URL, testWhsec(t), nil, -32027, "callback rejected")
+	subscribeExpectCode(ctx, t, cs, "github.webhook", streamID, rs.URL, testWhsec(t), nil, -32027, "http_4xx")
 
 	// A failed verification leaves no subscription behind.
 	_, err := st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL, "github.webhook", string(pollArgs(streamID)))
@@ -416,7 +419,7 @@ func TestSubscribeChallengeMismatch(t *testing.T) {
 	acct, streamID, token := streamWithSource(t, st, "github")
 	cs := subscribeClient(ctx, t, ts.URL, token)
 
-	subscribeExpectCode(ctx, t, cs, "github.webhook", streamID, rs.URL, testWhsec(t), nil, -32027, "challenge mismatch")
+	subscribeExpectCode(ctx, t, cs, "github.webhook", streamID, rs.URL, testWhsec(t), nil, -32027, "challenge_failed")
 	_, err := st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL, "github.webhook", string(pollArgs(streamID)))
 	if !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("registry row survived a mismatched challenge: %v", err)
@@ -464,7 +467,7 @@ func TestSubscribeRefreshKeepsGrantOnFailedHandshake(t *testing.T) {
 	// secret and a longer TTL — neither may take effect.
 	recv.failVerifications(http.StatusServiceUnavailable)
 	longer := int64(30 * 24 * 3600 * 1000)
-	subscribeExpectCode(ctx, t, cs, "github.webhook", streamID, rs.URL, testWhsec(t), &longer, -32027, "callback rejected")
+	subscribeExpectCode(ctx, t, cs, "github.webhook", streamID, rs.URL, testWhsec(t), &longer, -32027, "http_5xx")
 	if recv.handshakes() != 2 {
 		t.Fatalf("handshakes = %d, want 2 (original + failed refresh)", recv.handshakes())
 	}
@@ -586,7 +589,57 @@ func TestSubscribeBlockedBySSRFGuard(t *testing.T) {
 
 	_, streamID, token := streamWithSource(t, st, "github")
 	cs := subscribeClient(ctx, t, ts.URL, token)
-	subscribeExpectCode(ctx, t, cs, "github.webhook", streamID, rs.URL, testWhsec(t), nil, -32027, "callback address blocked")
+	subscribeExpectCode(ctx, t, cs, "github.webhook", streamID, rs.URL, testWhsec(t), nil, -32027, "connection_refused")
+}
+
+// socketTimeout satisfies net.Error the way a transport timeout does —
+// the class VerifyCallback chains under its unreachable sentinel.
+type socketTimeout struct{}
+
+var _ net.Error = socketTimeout{}
+
+func (socketTimeout) Error() string   { return "delivery: socket timed out" }
+func (socketTimeout) Timeout() bool   { return true }
+func (socketTimeout) Temporary() bool { return true }
+
+// TestCallbackReasonEnum pins #15's contract at the mapping table:
+// CallbackEndpointError.data.reason comes from the spec's closed enum,
+// every handshake category lands on its enum value, and the guard's
+// verdicts are indistinguishable — blocked, unresolvable, and every
+// other transport failure read as one connection_refused, so the wire
+// never tells a caller how a name resolved. The wrapped rows are the
+// exact shapes VerifyCallback produces (its cause-preserving multi-%w
+// and its typed RejectedError); the e2e assertions above pin the same
+// values on the wire through real receivers.
+func TestCallbackReasonEnum(t *testing.T) {
+	rows := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"challenge mismatch", delivery.ErrChallengeMismatch, reasonChallengeFailed},
+		{"deadline through the wrap", fmt.Errorf("%w: %w", delivery.ErrEndpointUnreachable, context.DeadlineExceeded), reasonTimeout},
+		{"socket timeout through the wrap", fmt.Errorf("%w: %w", delivery.ErrEndpointUnreachable, socketTimeout{}), reasonTimeout},
+		{"tls failure through the wrap", fmt.Errorf("%w: %w", delivery.ErrEndpointUnreachable, &tls.CertificateVerificationError{Err: errors.New("x509: certificate signed by unknown authority")}), reasonTLSError},
+		{"4xx answer", &delivery.RejectedError{Status: http.StatusNotFound}, reasonHTTP4xx},
+		{"5xx answer", &delivery.RejectedError{Status: http.StatusServiceUnavailable}, reasonHTTP5xx},
+		{"redirect refusal", delivery.ErrEndpointRejected, reasonHTTP4xx},
+		{"blocked address", delivery.ErrBlockedIP, reasonConnectionRefused},
+		{"unresolvable host", delivery.ErrUnresolvable, reasonConnectionRefused},
+		{"unreachable endpoint", delivery.ErrEndpointUnreachable, reasonConnectionRefused},
+		{"unclassified internal", errors.New("delivery: id mint failed"), reasonConnectionRefused},
+	}
+	for _, tt := range rows {
+		if got := callbackReason(tt.err); got != tt.want {
+			t.Errorf("%s: callbackReason = %q, want %q", tt.name, got, tt.want)
+		}
+	}
+
+	// The oracle closure itself: the guard's verdicts are the same
+	// string, not merely similar ones.
+	if blocked, unresolvable := callbackReason(delivery.ErrBlockedIP), callbackReason(delivery.ErrUnresolvable); blocked != unresolvable {
+		t.Fatalf("blocked (%q) and unresolvable (%q) are distinguishable on the wire", blocked, unresolvable)
+	}
 }
 
 func TestUnsubscribe(t *testing.T) {

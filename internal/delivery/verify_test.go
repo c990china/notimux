@@ -2,9 +2,11 @@ package delivery
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -71,6 +73,26 @@ func TestVerifyCallbackRejected(t *testing.T) {
 	if !errors.Is(err, ErrEndpointRejected) {
 		t.Fatalf("err = %v, want ErrEndpointRejected", err)
 	}
+	// The status class survives the sentinel: the spec's reason enum
+	// splits http_4xx from http_5xx (#15).
+	var rej *RejectedError
+	if !errors.As(err, &rej) || rej.Status != http.StatusNotFound {
+		t.Fatalf("err = %v, want RejectedError with status 404", err)
+	}
+}
+
+func TestVerifyCallbackRejected5xx(t *testing.T) {
+	srv := verifyServer(t, 503, nil)
+	client := GuardConfig{AllowPrivate: true}.Client(2 * time.Second)
+	_, secret := testSecret(t)
+	err := VerifyCallback(context.Background(), client, srv.URL, "sub_5xx", secret)
+	if !errors.Is(err, ErrEndpointRejected) {
+		t.Fatalf("err = %v, want ErrEndpointRejected", err)
+	}
+	var rej *RejectedError
+	if !errors.As(err, &rej) || rej.Status != http.StatusServiceUnavailable {
+		t.Fatalf("err = %v, want RejectedError with status 503", err)
+	}
 }
 
 func TestVerifyCallbackUnreachable(t *testing.T) {
@@ -81,6 +103,48 @@ func TestVerifyCallbackUnreachable(t *testing.T) {
 	err := VerifyCallback(context.Background(), client, "http://127.0.0.1:1/x", "sub_test", secret)
 	if !errors.Is(err, ErrEndpointUnreachable) {
 		t.Fatalf("err = %v, want ErrEndpointUnreachable", err)
+	}
+}
+
+func TestVerifyCallbackTimeoutKeepsClass(t *testing.T) {
+	// A stalled receiver against a short client timeout: the class
+	// must survive VerifyCallback's cause-preserving wrap (#15) — the
+	// spec's reason enum names timeout, so a bare unreachable sentinel
+	// would read connection_refused on the wire and lie.
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) }) // unblocks the handler before srv.Close waits on it
+	client := GuardConfig{AllowPrivate: true}.Client(50 * time.Millisecond)
+	_, secret := testSecret(t)
+	err := VerifyCallback(context.Background(), client, srv.URL, "sub_timeout", secret)
+	if !errors.Is(err, ErrEndpointUnreachable) {
+		t.Fatalf("err = %v, want ErrEndpointUnreachable", err)
+	}
+	var netErr net.Error
+	if !errors.As(err, &netErr) || !netErr.Timeout() {
+		t.Fatalf("err = %v, want a net.Error timeout through the wrap", err)
+	}
+}
+
+func TestVerifyCallbackTLSKeepsClass(t *testing.T) {
+	// A self-signed receiver against the default verifier (no TLS
+	// override in the GuardConfig): the certificate failure must stay
+	// a TLS class through the wrap (#15) — the spec's reason enum
+	// names tls_error.
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	t.Cleanup(srv.Close)
+	client := GuardConfig{AllowPrivate: true}.Client(2 * time.Second)
+	_, secret := testSecret(t)
+	err := VerifyCallback(context.Background(), client, srv.URL, "sub_tls", secret)
+	if !errors.Is(err, ErrEndpointUnreachable) {
+		t.Fatalf("err = %v, want ErrEndpointUnreachable", err)
+	}
+	var tlsErr *tls.CertificateVerificationError
+	if !errors.As(err, &tlsErr) {
+		t.Fatalf("err = %v, want a tls.CertificateVerificationError through the wrap", err)
 	}
 }
 

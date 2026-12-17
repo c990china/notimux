@@ -428,33 +428,35 @@ func (e *webhookEngine) attempt(ctx context.Context, sub store.WebhookSubscripti
 // deliveryErrorCategory maps an attempt's outcome onto the spec's
 // lastError enum (SEP-3415: connection_refused, timeout, tls_error,
 // http_4xx, http_5xx; challenge_failed is a verification outcome this
-// engine never records on a delivery). Categorical by construction —
+// engine never records on a delivery). The constants are shared with
+// callbackReason (events_subscribe.go), which maps the handshake's
+// synchronous error onto the same enum. Categorical by construction —
 // no response bytes, no oracle.
 func deliveryErrorCategory(resp *http.Response, err error) string {
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
-			return "timeout"
+			return reasonTimeout
 		}
 		var netErr net.Error
 		if errors.As(err, &netErr) && netErr.Timeout() {
-			return "timeout"
+			return reasonTimeout
 		}
 		var tlsErr *tls.CertificateVerificationError
 		if errors.As(err, &tlsErr) {
-			return "tls_error"
+			return reasonTLSError
 		}
 		if errors.Is(err, delivery.ErrRedirect) {
 			// A redirect is this server's policy refusal of a 3xx
 			// answer — the receiver responded, so the nearest spec
 			// category is http_4xx.
-			return "http_4xx"
+			return reasonHTTP4xx
 		}
-		return "connection_refused"
+		return reasonConnectionRefused
 	}
 	if resp.StatusCode/100 == 5 {
-		return "http_5xx"
+		return reasonHTTP5xx
 	}
-	return "http_4xx"
+	return reasonHTTP4xx
 }
 
 // stillGranted re-reads the grant. A missing row is stop. A lookup

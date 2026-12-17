@@ -22,9 +22,11 @@ package mcp
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -40,6 +42,21 @@ const (
 
 	// codeCallbackEndpoint is the spec's CallbackEndpointError.
 	codeCallbackEndpoint = -32027
+)
+
+// The spec's categorical error reasons (SEP-3415) — the closed
+// vocabulary for CallbackEndpointError.data.reason and
+// deliveryStatus.lastError, shared by callbackReason below and
+// deliveryErrorCategory in webhook.go so the two wire surfaces cannot
+// drift. The class of failure is all a caller learns: never response
+// bytes, never how a name resolved.
+const (
+	reasonConnectionRefused = "connection_refused"
+	reasonTimeout           = "timeout"
+	reasonTLSError          = "tls_error"
+	reasonHTTP4xx           = "http_4xx"
+	reasonHTTP5xx           = "http_5xx"
+	reasonChallengeFailed   = "challenge_failed"
 )
 
 // TTL bounds (SEP-3415: clamping announces itself via refreshBefore —
@@ -509,10 +526,14 @@ func (s *Server) verifyCallback(ctx context.Context, sub store.WebhookSubscripti
 	defer cancel()
 	err := delivery.VerifyCallback(vctx, s.deliveryClient, sub.URL, sub.ID, secret)
 	if err != nil {
+		// The raw error rides the log only: blocked vs unresolvable is
+		// operator signal, deliberately collapsed to one reason on the
+		// wire (#15).
 		s.opts.Logger.Warn("webhook verification failed",
 			"subscription_id", sub.ID,
 			"owner_account", sub.OwnerAccount,
 			"reason", callbackReason(err),
+			"err", err,
 		)
 		return err
 	}
@@ -561,25 +582,49 @@ func (s *Server) unsubscribe(ctx context.Context, params *UnsubscribeEventsParam
 	return &UnsubscribeEventsResult{ResultType: "complete"}, nil
 }
 
-// callbackReason maps handshake failures to categorical strings — no
-// response bytes, no address material beyond the class of failure.
+// callbackReason maps a failed handshake onto the spec's reason enum
+// (SEP-3415) — the closed vocabulary CallbackEndpointError.data.reason
+// carries, mirroring the delivery engine's lastError categorization
+// (deliveryErrorCategory, webhook.go). The SSRF guard's verdicts are
+// deliberately indistinguishable here (#15): blocked and unresolvable
+// both read as one connection failure, so a caller learns nothing
+// about how a name resolved against the special-purpose ranges — the
+// resolution oracle the free-form reasons opened.
 func callbackReason(err error) string {
-	switch {
-	case errors.Is(err, delivery.ErrBlockedIP):
-		return "callback address blocked"
-	case errors.Is(err, delivery.ErrUnresolvable):
-		return "callback address unresolvable"
-	case errors.Is(err, delivery.ErrNotHTTPS), errors.Is(err, delivery.ErrBadURL):
-		return "callback url invalid"
-	case errors.Is(err, delivery.ErrEndpointUnreachable):
-		return "callback unreachable"
-	case errors.Is(err, delivery.ErrEndpointRejected):
-		return "callback rejected the handshake"
-	case errors.Is(err, delivery.ErrChallengeMismatch):
-		return "challenge mismatch"
-	default:
-		return "callback verification failed"
+	if errors.Is(err, delivery.ErrChallengeMismatch) {
+		return reasonChallengeFailed
 	}
+	// Transport classes, read through VerifyCallback's cause-preserving
+	// wrap: a deadline or socket timeout, then a certificate failure.
+	if errors.Is(err, context.DeadlineExceeded) {
+		return reasonTimeout
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return reasonTimeout
+	}
+	var tlsErr *tls.CertificateVerificationError
+	if errors.As(err, &tlsErr) {
+		return reasonTLSError
+	}
+	var rej *delivery.RejectedError
+	if errors.As(err, &rej) {
+		if rej.Status/100 == 5 {
+			return reasonHTTP5xx
+		}
+		return reasonHTTP4xx
+	}
+	// A bare ErrEndpointRejected is the redirect refusal: the receiver
+	// answered 3xx and this server does not follow — the same
+	// http_4xx read deliveryErrorCategory takes.
+	if errors.Is(err, delivery.ErrEndpointRejected) {
+		return reasonHTTP4xx
+	}
+	// Blocked, unresolvable, unreachable, and anything unclassified:
+	// one connection failure, no finer grain on the wire. (A static
+	// URL problem never reaches here — ValidateURL answers it
+	// InvalidParams before the dial.)
+	return reasonConnectionRefused
 }
 
 func errNotFoundSubscription() error {

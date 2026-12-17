@@ -63,11 +63,15 @@ type WebhookSubscription struct {
 // created_by_token, and takes the caller's secret, status, and expiry.
 // A refresh does not adopt the grant. When the secret changes, the
 // replaced one moves into prev_secret with a grace window (SEP-3415
-// rotation: in-flight deliveries verify under either). A grant whose
-// creator is already revoked is not extended — ErrCreatorRevoked, and
-// the dead row is removed so the identity key is free for a later
-// subscribe. The stored row is read back into sub so the caller sees
-// the surviving identity.
+// rotation: in-flight deliveries verify under either). Rotation
+// detection compares the deterministic secret_fingerprint, never the
+// sealed secret — a random GCM nonce makes two seals of one value
+// differ, so a ciphertext comparison read a re-upsert of the same
+// secret (an RPC retry, a plain refresh) as another rotation and wiped
+// prev_secret mid-grace (issue #10). A grant whose creator is already
+// revoked is not extended — ErrCreatorRevoked, and the dead row is
+// removed so the identity key is free for a later subscribe. The stored
+// row is read back into sub so the caller sees the surviving identity.
 func (s *Store) UpsertWebhookSubscription(ctx context.Context, sub *WebhookSubscription, rotationGrace time.Duration) error {
 	if sub.CreatedByToken != "" {
 		revoked, err := s.TokenRevoked(ctx, sub.CreatedByToken)
@@ -86,6 +90,7 @@ func (s *Store) UpsertWebhookSubscription(ctx context.Context, sub *WebhookSubsc
 		}
 		stored = sealed
 	}
+	fp := s.secretFingerprint(sub.Secret)
 	var createdBy any
 	if sub.CreatedByToken != "" {
 		createdBy = sub.CreatedByToken
@@ -94,19 +99,21 @@ func (s *Store) UpsertWebhookSubscription(ctx context.Context, sub *WebhookSubsc
 	if _, err := s.db.ExecContext(ctx, `
 		INSERT INTO webhook_subscriptions
 			(id, owner_account, stream_id, url, event_name, arguments,
-			 secret, status, expires_at, created_at, updated_at, created_by_token)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 secret, secret_fingerprint, status, expires_at, created_at,
+			 updated_at, created_by_token)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(owner_account, url, event_name, arguments) DO UPDATE SET
 			secret     = excluded.secret,
+			secret_fingerprint = excluded.secret_fingerprint,
 			status     = excluded.status,
 			expires_at = excluded.expires_at,
 			updated_at = excluded.updated_at,
 			prev_secret = CASE
-				WHEN webhook_subscriptions.secret = excluded.secret
+				WHEN webhook_subscriptions.secret_fingerprint = excluded.secret_fingerprint
 				THEN webhook_subscriptions.prev_secret
 				ELSE webhook_subscriptions.secret END,
 			prev_secret_expires = CASE
-				WHEN webhook_subscriptions.secret = excluded.secret
+				WHEN webhook_subscriptions.secret_fingerprint = excluded.secret_fingerprint
 				THEN webhook_subscriptions.prev_secret_expires
 				ELSE ? END
 		WHERE webhook_subscriptions.created_by_token IS NULL
@@ -116,7 +123,7 @@ func (s *Store) UpsertWebhookSubscription(ctx context.Context, sub *WebhookSubsc
 				  AND tokens.revoked_at IS NULL
 		   )`,
 		sub.ID, sub.OwnerAccount, sub.StreamID, sub.URL, sub.EventName, sub.Arguments,
-		stored, sub.Status, formatTime(sub.ExpiresAt), formatTime(sub.CreatedAt), formatTime(sub.UpdatedAt),
+		stored, fp, sub.Status, formatTime(sub.ExpiresAt), formatTime(sub.CreatedAt), formatTime(sub.UpdatedAt),
 		createdBy,
 		formatTime(prevExpires),
 	); err != nil {

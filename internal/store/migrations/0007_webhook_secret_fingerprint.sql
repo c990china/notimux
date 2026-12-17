@@ -1,0 +1,12 @@
+-- Webhook rotation detection (issue #10, 2026-12-17): secret is sealed
+-- with a random GCM nonce, so two seals of the same whsec_ never compare
+-- equal — the upsert's same-secret branch read every refresh as a
+-- rotation and overwrote prev_secret mid-grace. secret_fingerprint holds
+-- the deterministic, keyed MAC of the plaintext that the upsert's CASE
+-- compares instead of the ciphertext. Keyed deliberately: an unkeyed
+-- digest would expose weak consumer-chosen secrets to offline guessing.
+-- Rows written before this migration have NULL, which never matches, so
+-- a legacy row's first refresh rotates once — arming a same-secret grace
+-- (harmless: both signatures verify) rather than skipping a real one.
+-- Every upsert stamps the column, so this is once per row.
+ALTER TABLE webhook_subscriptions ADD COLUMN secret_fingerprint TEXT;

@@ -30,6 +30,7 @@ type Store struct {
 	db     *sql.DB
 	logger *slog.Logger
 	gcm    cipher.AEAD // nil when no secret key was configured
+	macKey []byte      // the configured key; HMAC input for secret fingerprints
 }
 
 // SetLogger sets the store's logger, used for non-fatal diagnostics
@@ -75,6 +76,7 @@ func OpenSQLite(ctx context.Context, path string, opts ...Option) (*Store, error
 			return nil, fmt.Errorf("store: init secret cipher: %w", err)
 		}
 		st.gcm = gcm
+		st.macKey = openOpts.secretKey
 	}
 	return st, nil
 }

@@ -331,6 +331,185 @@ func TestRevokeDeletesOnlyCreatorGrants(t *testing.T) {
 	}
 }
 
+// TestWebhookSameSecretRefreshKeepsRotationGrace pins issue #10: a
+// re-upsert of the SAME secret — an RPC retry after a lost response, a
+// plain TTL refresh — is not a rotation. Ciphertext comparison said it
+// was: sealConfig mints a random GCM nonce, so two seals of one secret
+// never compare equal, and every refresh inside the grace hour
+// overwrote prev_secret with a seal of the current secret. Both storage
+// modes pin it; the sealed one is the production path.
+func TestWebhookSameSecretRefreshKeepsRotationGrace(t *testing.T) {
+	run := func(t *testing.T, st *Store) {
+		ctx := context.Background()
+		acct, err := st.CreateAccount(ctx, "grace-owner")
+		if err != nil {
+			t.Fatalf("account: %v", err)
+		}
+		now := time.Now().UTC().Truncate(time.Second)
+		mk := func(secret string, at time.Time) WebhookSubscription {
+			return WebhookSubscription{
+				ID:           "sub_gr",
+				OwnerAccount: acct.ID,
+				StreamID:     "strm_ws_gr",
+				URL:          "https://cb.example.com/gr",
+				EventName:    "github.webhook",
+				Arguments:    `{"stream":"strm_ws_gr"}`,
+				Secret:       secret,
+				Status:       WebhookSubActive,
+				ExpiresAt:    at.Add(24 * time.Hour),
+				CreatedAt:    at,
+				UpdatedAt:    at,
+			}
+		}
+		key := func(sub WebhookSubscription) WebhookSubscription {
+			row, err := st.GetWebhookSubscriptionByKey(ctx, sub.OwnerAccount, sub.URL, sub.EventName, sub.Arguments)
+			if err != nil {
+				t.Fatalf("row: %v", err)
+			}
+			return row
+		}
+
+		// Subscribe under A, rotate to B, then re-upsert B — the
+		// retry — all within the grace hour.
+		subA := mk("whsec_old", now)
+		if err := st.UpsertWebhookSubscription(ctx, &subA, time.Hour); err != nil {
+			t.Fatalf("upsert A: %v", err)
+		}
+		rot := mk("whsec_new", now.Add(time.Minute))
+		if err := st.UpsertWebhookSubscription(ctx, &rot, time.Hour); err != nil {
+			t.Fatalf("rotate A→B: %v", err)
+		}
+		afterRot := key(rot)
+		if afterRot.Secret != "whsec_new" || afterRot.PrevSecret != "whsec_old" {
+			t.Fatalf("rotation did not arm the grace: secret=%q prev=%q", afterRot.Secret, afterRot.PrevSecret)
+		}
+		if afterRot.PrevSecretExpires == nil {
+			t.Fatal("rotation did not set a grace expiry")
+		}
+
+		// The re-upsert of the same secret inside the grace window:
+		// the grace must survive it untouched.
+		retry := mk("whsec_new", now.Add(2*time.Minute))
+		if err := st.UpsertWebhookSubscription(ctx, &retry, time.Hour); err != nil {
+			t.Fatalf("retry B: %v", err)
+		}
+		afterRetry := key(retry)
+		if afterRetry.Secret != "whsec_new" {
+			t.Fatalf("retry moved the secret: %q", afterRetry.Secret)
+		}
+		if afterRetry.PrevSecret != "whsec_old" {
+			t.Fatalf("same-secret upsert wiped the rotation grace: prev=%q want %q", afterRetry.PrevSecret, "whsec_old")
+		}
+		if !afterRetry.PrevSecretExpires.Equal(*afterRot.PrevSecretExpires) {
+			t.Fatalf("same-secret upsert re-armed the grace: expires=%v want %v",
+				afterRetry.PrevSecretExpires, afterRot.PrevSecretExpires)
+		}
+
+		// A genuine second rotation still moves the grace.
+		rot2 := mk("whsec_third", now.Add(3*time.Minute))
+		if err := st.UpsertWebhookSubscription(ctx, &rot2, time.Hour); err != nil {
+			t.Fatalf("rotate B→C: %v", err)
+		}
+		if key(rot2).PrevSecret != "whsec_new" {
+			t.Fatalf("second rotation did not move the grace: prev=%q want %q", key(rot2).PrevSecret, "whsec_new")
+		}
+	}
+
+	t.Run("sealed", func(t *testing.T) {
+		dir := t.TempDir()
+		run(t, openEncrypted(t, dir+"/n.db", "", make([]byte, 32)))
+	})
+	t.Run("plaintext at rest", func(t *testing.T) {
+		run(t, testStore(t))
+	})
+}
+
+// TestWebhookLegacyRowWithoutFingerprintRotatesOnce pins the migration
+// 0007 backfill semantics: rows written before the fingerprint column
+// have NULL, which never equals the incoming fingerprint, so their first
+// refresh takes the rotate branch — a same-secret refresh arms a
+// same-secret grace (harmless: both signatures verify) rather than
+// silently skipping a real rotation. The write stamps the fingerprint,
+// so the behavior is once per row.
+func TestWebhookLegacyRowWithoutFingerprintRotatesOnce(t *testing.T) {
+	ctx := context.Background()
+	st := testStore(t)
+	acct, err := st.CreateAccount(ctx, "legacy-fp")
+	if err != nil {
+		t.Fatalf("account: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// A row minted the pre-0007 way: no fingerprint.
+	if _, err := st.db.ExecContext(ctx, `
+		INSERT INTO webhook_subscriptions
+			(id, owner_account, stream_id, url, event_name, arguments,
+			 secret, status, expires_at, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		"sub_legacy_fp", acct.ID, "strm_ws_legacy_fp", "https://cb.example.com/legacy",
+		"github.webhook", `{"stream":"strm_ws_legacy_fp"}`,
+		"whsec_legacy", WebhookSubActive,
+		formatTime(now.Add(24*time.Hour)), formatTime(now), formatTime(now),
+	); err != nil {
+		t.Fatalf("seed legacy row: %v", err)
+	}
+
+	// First refresh, same secret: the NULL fingerprint never matches,
+	// so the row rotates once — and the write stamps the token.
+	same := WebhookSubscription{
+		ID:           "sub_legacy_fp",
+		OwnerAccount: acct.ID,
+		StreamID:     "strm_ws_legacy_fp",
+		URL:          "https://cb.example.com/legacy",
+		EventName:    "github.webhook",
+		Arguments:    `{"stream":"strm_ws_legacy_fp"}`,
+		Secret:       "whsec_legacy",
+		Status:       WebhookSubActive,
+		ExpiresAt:    now.Add(48 * time.Hour),
+		CreatedAt:    now,
+		UpdatedAt:    now.Add(time.Minute),
+	}
+	if err := st.UpsertWebhookSubscription(ctx, &same, time.Hour); err != nil {
+		t.Fatalf("refresh legacy row: %v", err)
+	}
+	row, err := st.GetWebhookSubscriptionByKey(ctx, acct.ID, same.URL, same.EventName, same.Arguments)
+	if err != nil {
+		t.Fatalf("row after first refresh: %v", err)
+	}
+	if row.PrevSecret != "whsec_legacy" {
+		t.Fatalf("legacy row's first refresh did not rotate: prev=%q", row.PrevSecret)
+	}
+	var fp string
+	if err := st.db.QueryRowContext(ctx,
+		`SELECT secret_fingerprint FROM webhook_subscriptions WHERE id = ?`, row.ID,
+	).Scan(&fp); err != nil {
+		t.Fatalf("read fingerprint: %v", err)
+	}
+	if fp == "" {
+		t.Fatal("first refresh did not stamp the fingerprint")
+	}
+	// Nothing is sealed here, so the token is the secret itself.
+	if fp != "whsec_legacy" {
+		t.Fatalf("plaintext-mode fingerprint = %q, want the secret", fp)
+	}
+
+	// Second refresh, same secret again: the stamped fingerprint
+	// matches now, the spurious grace is kept as-is, never re-armed.
+	again := same
+	again.UpdatedAt = now.Add(2 * time.Minute)
+	if err := st.UpsertWebhookSubscription(ctx, &again, time.Hour); err != nil {
+		t.Fatalf("second refresh: %v", err)
+	}
+	row2, err := st.GetWebhookSubscriptionByKey(ctx, acct.ID, same.URL, same.EventName, same.Arguments)
+	if err != nil {
+		t.Fatalf("row after second refresh: %v", err)
+	}
+	if row2.PrevSecret != "whsec_legacy" || !row2.PrevSecretExpires.Equal(*row.PrevSecretExpires) {
+		t.Fatalf("stamped row rotated again: prev=%q expires=%v want %q / %v",
+			row2.PrevSecret, row2.PrevSecretExpires, row.PrevSecret, row.PrevSecretExpires)
+	}
+}
+
 func TestTokenRevokedDoesNotTouchUsage(t *testing.T) {
 	ctx := context.Background()
 	st := testStore(t)

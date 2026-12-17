@@ -89,14 +89,25 @@ func retryBackoff(attempt int64) time.Duration {
 // webhookOccurrence is the poll occurrence plus the cursor — the wire
 // shape of a webhook delivery body. Clients MUST NOT depend on
 // receiving gap/terminated envelopes (the spec's frame rules), but
-// event bodies carry the same resume cursor poll and push do.
+// event bodies carry the same resume cursor poll and push do. That
+// cursor is the subscription's watermark (SEP-3415, #9): everything at
+// or before it is acknowledged or abandoned, so a conformant receiver
+// persists it as its resume point — and the engine must therefore
+// stamp the ack floor, NEVER the event's own position. The floor
+// cannot cover an event still being attempted, so a body delivered
+// while an earlier event still owes its receiver says so, and
+// persisting it can never skip that earlier event.
 type webhookOccurrence struct {
 	EventOccurrence
 	Cursor string `json:"cursor"`
 }
 
-// gapEnvelope reports positions the receiver will never see (retention
-// eviction or abandoned deliveries). Shape pinned at M7 conformance.
+// gapEnvelope reports positions the receiver will never see: retention
+// eviction (the forward-jump check in deliver), or an event abandoned
+// at the attempt bound — the notice goes out before the abandoning ack
+// advances the watermark past it (#9). Either way the cursor is the
+// hole's end, the highest never-arriving position, so a receiver that
+// persists it skips exactly the hole. Shape pinned at M7 conformance.
 type gapEnvelope struct {
 	Type   string `json:"type"`
 	Cursor string `json:"cursor"`
@@ -246,19 +257,33 @@ func (e *webhookEngine) deliver(ctx context.Context, sub store.WebhookSubscripti
 	}
 	secrets := e.signingSecrets(sub)
 
-	// Gap detection seeds from the watermark (the ack floor) when this
-	// process has not yet delivered on this subscription. The watermark
-	// is the only sound basis for a first pass — guessing (-1) would
-	// emit a false gap whose cursor tells a trusting receiver to skip
-	// positions it may not have. On a transient queue failure, skip the
-	// subscription this tick and try again.
+	// The ack floor, read once per batch (#9): every body this batch
+	// carries it as its cursor — the watermark, never the event's own
+	// position. Staleness within the batch is strictly safe: acks
+	// issued mid-batch are not reflected, so a stamped cursor can only
+	// lag the true floor, never run ahead — a receiver resuming from
+	// it replays at worst already-acked events, the at-least-once price
+	// receivers already pay and dedupe by eventId. Per-due re-reads
+	// were considered and rejected: a broker round trip per delivery
+	// buys no safety the floor's semantics do not already give. On a
+	// transient queue failure, skip the subscription this tick — no
+	// sound basis for the body cursor, and (as before) none for gap
+	// detection: guessing a position would emit a false gap whose
+	// cursor tells a trusting receiver to skip positions it may not
+	// have.
+	floor, err := e.queue.Watermark(ctx, sub.StreamID, sub.ID)
+	if err != nil {
+		return
+	}
+	// Gap detection seeds from that floor on this process's first pass
+	// over the subscription — lastSeq carries the highest position
+	// handed toward this receiver, advisory only (after a restart with
+	// holes still in flight, a redundant gap envelope is harmless, a
+	// missing one is not; the spec prices at-least-once, receivers own
+	// their cursors).
 	seen, known := e.lastSeq[sub.ID]
 	if !known {
-		wm, err := e.queue.Watermark(ctx, sub.StreamID, sub.ID)
-		if err != nil {
-			return
-		}
-		seen = wm
+		seen = floor
 	}
 
 	for _, due := range dues {
@@ -288,7 +313,7 @@ func (e *webhookEngine) deliver(ctx context.Context, sub store.WebhookSubscripti
 
 		body, merr := json.Marshal(webhookOccurrence{
 			EventOccurrence: occurrence(sub.EventName, due.Envelope()),
-			Cursor:          encodePollCursor(sub.StreamID, due.Seq()),
+			Cursor:          encodePollCursor(sub.StreamID, floor),
 		})
 		if merr != nil {
 			// Unmarshalable occurrence cannot ever deliver: abandon.
@@ -378,8 +403,19 @@ func (e *webhookEngine) attempt(ctx context.Context, sub store.WebhookSubscripti
 	}
 
 	// Retryable. At the bound, abandon explicitly — the recorded
-	// category is the receipt.
+	// category is the receipt — and say so (#9): one best-effort gap
+	// envelope for the position this receiver will never see
+	// successfully delivered. The notice goes out BEFORE the ack — the
+	// ack advances the watermark, and every later body would otherwise
+	// silently carry a cursor beyond an event the receiver was never
+	// told about. A crash between notice and ack resurrects the event
+	// through the broker's redelivery: no lie told, one more chance
+	// taken — the right side of that trade.
 	if due.Attempts() >= maxAttempts {
+		e.postEnvelope(ctx, sub, secrets, &gapEnvelope{
+			Type:   "gap",
+			Cursor: encodePollCursor(sub.StreamID, due.Seq()),
+		})
 		delete(e.msgIDs, mkey)
 		_ = due.Ack(ctx)
 		_ = e.s.opts.Store.MarkWebhookError(ctx, sub.ID, category, now)

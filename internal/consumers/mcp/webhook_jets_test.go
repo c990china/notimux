@@ -118,5 +118,19 @@ func TestWebhookEngineOverJetStream(t *testing.T) {
 	}
 	verifyPostSig(t, secret, posts[0])
 	verifyPostSig(t, secret, posts[1])
+
+	// #9 over the real broker: every body carries the consumer's ack
+	// floor (the per-batch Info read under bus.Watermark), which the
+	// failed attempt held at 0 — never the event's own position 1.
+	// Persisting either cursor and resuming cannot skip evt_jet.
+	for i, p := range posts {
+		var b eventBody
+		if err := json.Unmarshal(p.Body, &b); err != nil {
+			t.Fatalf("post %d body: %v", i, err)
+		}
+		if seq, derr := decodePollCursor(b.Cursor, streamID); derr != nil || seq != 0 {
+			t.Fatalf("post %d cursor = seq %d (%v), want 0 — the broker's ack floor", i, seq, derr)
+		}
+	}
 	_ = acct
 }

@@ -96,8 +96,11 @@ receipt; recreate the stream, then the automation.
   notimux answers with its finite default (allowed by the suite). The
   id is derived deterministically over your key, so re-subscribing —
   even after a full unsubscribe cycle — addresses the same
-  subscription. Unsubscribe answers an empty result; an unknown key
-  is `-32023`.
+  subscription. Unsubscribe resolves the same key —
+  `{name, arguments, delivery: {url}}` (the url nests like
+  subscribe's; there is no top-level form, and a body missing it is
+  `-32602`) — and answers an empty result; an unknown key is
+  `-32023`.
 - Before activation, the server POSTs
   `{"type":"verification","challenge":…}` signed like any delivery —
   answer 2xx with the challenge echoed (raw body or

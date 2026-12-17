@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -244,7 +245,7 @@ func TestSubscribeDeterministicID(t *testing.T) {
 	first := mustSubscribe(ctx, t, cs, "github.webhook", streamID, rs.URL, testWhsec(t), nil)
 
 	// Unsubscribe, then subscribe the same key again: same id.
-	params := &UnsubscribeEventsParams{Name: "github.webhook", Arguments: pollArgs(streamID), URL: rs.URL}
+	params := &UnsubscribeEventsParams{Name: "github.webhook", Arguments: pollArgs(streamID), Delivery: UnsubscribeDelivery{URL: rs.URL}}
 	if _, err := mcp.CallCustomMethod[*UnsubscribeEventsParams, *UnsubscribeEventsResult](ctx, cs, eventsMethodUnsubscribe, params); err != nil {
 		t.Fatalf("unsubscribe: %v", err)
 	}
@@ -581,7 +582,7 @@ func TestUnsubscribe(t *testing.T) {
 
 	// The result is an empty Result (spec) — no fields beyond
 	// resultType ride it.
-	params := &UnsubscribeEventsParams{Name: "github.webhook", Arguments: pollArgs(streamID), URL: rs.URL}
+	params := &UnsubscribeEventsParams{Name: "github.webhook", Arguments: pollArgs(streamID), Delivery: UnsubscribeDelivery{URL: rs.URL}}
 	out, err := mcp.CallCustomMethod[*UnsubscribeEventsParams, *UnsubscribeEventsResult](ctx, cs, eventsMethodUnsubscribe, params)
 	if err != nil {
 		t.Fatalf("unsubscribe: %v", err)
@@ -609,4 +610,126 @@ func TestUnsubscribe(t *testing.T) {
 	if !errors.As(err, &wire) || wire.Code != -32023 {
 		t.Fatalf("second unsubscribe error = %v, want -32023", err)
 	}
+}
+
+// TestUnsubscribeSpecBody pins the webhook-out wire at the JSON level.
+// #12's class of bug is invisible to struct-built tests — the SDK
+// client marshals our own struct, so the wire never carries the
+// suite's body — and the conformance suite's unsubscribe rows sit
+// behind the loopback wall locally (#16), so this is the only local
+// guard that row will have. The spec's literal bodies are posted
+// through raw HTTP, subscribe's leg included: that struct already
+// matches the spec, but nothing pinned it at the JSON level either.
+func TestUnsubscribeSpecBody(t *testing.T) {
+	ctx := context.Background()
+	ts, st, _, queue, _ := newWebhookStack(t, true)
+
+	recv := &echoReceiver{}
+	rs := httptest.NewTLSServer(recv.handler())
+	t.Cleanup(rs.Close)
+
+	acct, streamID, token := streamWithSource(t, st, "github")
+	sse := newPushSSEClient(t, ts.URL, token)
+
+	// postRaw posts a literal request body — the spec's, never a
+	// struct's — under the Final wire's routing header, and parses the
+	// response frame (readAll takes plain JSON or the SSE framing the
+	// 2026-07-28 wire puts on every POST response).
+	postRaw := func(body string) map[string]any {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/mcp", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("request: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("Mcp-Name", "github.webhook")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("do: %v", err)
+		}
+		defer resp.Body.Close()
+		frame := sse.readAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status %d, frame: %v", resp.StatusCode, frame)
+		}
+		return frame
+	}
+	resultOf := func(msg map[string]any) map[string]any {
+		res, ok := msg["result"].(map[string]any)
+		if !ok {
+			t.Fatalf("frame carries no result: %v", msg)
+		}
+		return res
+	}
+	expectInvalidParams := func(msg map[string]any) {
+		if e, ok := msg["error"].(map[string]any); !ok || e["code"] != float64(-32602) {
+			t.Fatalf("error = %v, want InvalidParams -32602: %v", msg["error"], msg)
+		} else if data, _ := e["data"].(map[string]any); data["detail"] != "delivery.url is required" {
+			t.Fatalf("error data = %v, want delivery.url named: %v", e["data"], e)
+		}
+	}
+
+	// The spec's subscribe body, verbatim in shape (SEP-3415
+	// "Subscribing"): the target nested under delivery, ttlMs a
+	// suggestion. cursor and maxAgeMs ride along unmodeled — tolerated,
+	// not honored (that gap is #9's, not this test's).
+	subscribeBody := fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"events/subscribe","params":{"name":"github.webhook","arguments":{"stream":%q},"delivery":{"mode":"webhook","url":%q,"secret":%q},"cursor":null,"maxAgeMs":300000,"ttlMs":3600000}}`,
+		streamID, rs.URL, testWhsec(t))
+	res := resultOf(postRaw(subscribeBody))
+	if res["resultType"] != "complete" {
+		t.Fatalf("subscribe result: %v", res)
+	}
+	id, _ := res["id"].(string)
+	if !strings.HasPrefix(id, "sub_") {
+		t.Fatalf("subscription id = %q, want sub_ prefix", res["id"])
+	}
+	ds, _ := res["deliveryStatus"].(map[string]any)
+	active, _ := ds["active"].(bool)
+	if !active {
+		t.Fatalf("deliveryStatus not active: %v", res)
+	}
+
+	// The spec's unsubscribe body: the url nested under delivery — the
+	// shape the top-level reader could not see, so a conformant client
+	// used to get a false NotFound and the grant kept delivering (#12).
+	unsubscribeBody := fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"events/unsubscribe","params":{"name":"github.webhook","arguments":{"stream":%q},"delivery":{"url":%q}}}`,
+		streamID, rs.URL)
+	out := resultOf(postRaw(unsubscribeBody))
+	if out["resultType"] != "complete" {
+		t.Fatalf("unsubscribe result: %v", out)
+	}
+	if _, carries := out["id"]; carries {
+		t.Fatalf("unsubscribe result is not empty: %v", out)
+	}
+	if _, err := st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL, "github.webhook", string(pollArgs(streamID))); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("row survived the spec-body unsubscribe: %v", err)
+	}
+	if queue.Exists(streamID, id) {
+		t.Fatal("consumer survived the spec-body unsubscribe")
+	}
+
+	// A repeat resolves no key: NotFound, kind subscription.
+	again := postRaw(unsubscribeBody)
+	e, ok := again["error"].(map[string]any)
+	if !ok {
+		t.Fatalf("repeat unsubscribe frame: %v", again)
+	}
+	if code, _ := e["code"].(float64); code != -32023 {
+		t.Fatalf("repeat unsubscribe error = %v, want -32023 NotFound", e)
+	}
+	if data, _ := e["data"].(map[string]any); data["kind"] != "subscription" {
+		t.Fatalf("repeat unsubscribe data = %v, want kind subscription", e)
+	}
+
+	// No url in any shape: statically invalid, InvalidParams — the
+	// honest answer where the empty-string lookup used to lie with a
+	// NotFound.
+	expectInvalidParams(postRaw(fmt.Sprintf(`{"jsonrpc":"2.0","id":4,"method":"events/unsubscribe","params":{"name":"github.webhook","arguments":{"stream":%q}}}`, streamID)))
+
+	// The removed top-level form: never the suite's shape, never
+	// documented, never exercised by a recorded client. The decoder
+	// drops the unknown field and the request fails loudly naming
+	// delivery.url — not the false NotFound of the empty-key era.
+	expectInvalidParams(postRaw(fmt.Sprintf(`{"jsonrpc":"2.0","id":5,"method":"events/unsubscribe","params":{"name":"github.webhook","arguments":{"stream":%q},"url":%q}}`, streamID, rs.URL)))
 }

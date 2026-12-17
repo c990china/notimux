@@ -11,7 +11,9 @@
 // target under `delivery` and carry `ttlMs` (clamped, never rejected);
 // the response is {id, refreshBefore, cursor, truncated,
 // deliveryStatus} with the id derived deterministically over the key;
-// unsubscribe answers an empty result. The one deliberate divergence:
+// unsubscribe nests the same way — {name, arguments, delivery:{url}},
+// no top-level form (#12) — and answers an empty result. The one
+// deliberate divergence:
 // an explicit ttlMs:null (a no-expiry request) is answered with
 // notimux's finite default — allowed by the suite, matching the
 // ROADMAP's finite-grants-only stance (§6, §14).
@@ -107,13 +109,25 @@ type SubscribeEventsResult struct {
 	DeliveryStatus DeliveryStatus `json:"deliveryStatus"`
 }
 
-// UnsubscribeEventsParams resolves by the subscription identity key —
-// the same tuple subscribe upserts on.
+// UnsubscribeDelivery is the spec's delivery object on
+// events/unsubscribe — the same target nesting subscribe takes, minus
+// the secret. mode rides it advisory-only: the identity key does not
+// carry mode, so it is accepted and ignored.
+type UnsubscribeDelivery struct {
+	Mode string `json:"mode,omitempty"`
+	URL  string `json:"url"`
+}
+
+// UnsubscribeEventsParams per the spec: name + arguments +
+// delivery.url resolve the same identity key subscribe upserts on. The
+// url nests under `delivery` (#12 — the M6-guessed top-level `url` was
+// never the suite's shape and is not accepted); a body without one is
+// InvalidParams, not a key that cannot match.
 type UnsubscribeEventsParams struct {
 	mcp.ParamsBase
-	Name      string          `json:"name"`
-	Arguments json.RawMessage `json:"arguments,omitempty"`
-	URL       string          `json:"url"`
+	Name      string              `json:"name"`
+	Arguments json.RawMessage     `json:"arguments,omitempty"`
+	Delivery  UnsubscribeDelivery `json:"delivery"`
 }
 
 // UnsubscribeEventsResult: an empty Result, per the spec.
@@ -439,10 +453,17 @@ func (s *Server) unsubscribe(ctx context.Context, params *UnsubscribeEventsParam
 	if err != nil {
 		return nil, err
 	}
+	// The spec's error table: a request statically missing its
+	// delivery.url is InvalidParams. Before #12 the field read
+	// top-level, so a conformant body resolved an empty url —
+	// answered NotFound while the grant kept delivering until TTL.
+	if params.Delivery.URL == "" {
+		return nil, errInvalidParams("delivery.url is required")
+	}
 
 	// Same-key resolution, eager cleanup: the queue goes away with the
 	// row, in the order that cannot strand a consumer.
-	sub, err := s.opts.Store.DeleteWebhookSubscriptionByKey(ctx, owner.ID, params.URL, et.Name, canon)
+	sub, err := s.opts.Store.DeleteWebhookSubscriptionByKey(ctx, owner.ID, params.Delivery.URL, et.Name, canon)
 	if err != nil {
 		return nil, errNotFoundSubscription()
 	}

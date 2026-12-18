@@ -26,9 +26,9 @@ import (
 // while its handshake is in flight — a refresh of an existing grant
 // verifies first and never demotes the row. A stale first subscribe
 // whose upsert lands after a sibling activated the same key cannot
-// demote it either (the upsert's conflict clause refuses active →
-// pending). Anything pending longer than the handshake window is a
-// crash leftover, swept by the engine pass.
+// demote or re-term it either (the conflict clause refuses a pending
+// write on an active row wholesale). Anything pending longer than the
+// handshake window is a crash leftover, swept by the engine pass.
 const (
 	WebhookSubPending = "pending"
 	WebhookSubActive  = "active"
@@ -67,13 +67,15 @@ type WebhookSubscription struct {
 // subscription keyed on (owner, url, event_name, arguments): a conflict
 // keeps the existing row's id, delivery status, created_at, and
 // created_by_token, and takes the caller's secret and expiry. A pending
-// write never demotes an active row (issue #29): a stale first
-// subscribe's upsert can land after a sibling cache-hit call activated
-// the same key — pending rows are invisible to the engine, so one
-// assignment would pause a live grant for the loser's handshake, and
-// its failure would delete it. The CASE guards status only; the
-// caller's secret and expiry still take effect. A refresh does not
-// adopt the grant. When the secret changes, the
+// write on an active row is refused wholesale (issues #29, #40): a
+// stale first subscribe's upsert can land after a sibling cache-hit
+// call activated the same key, and no call may re-term a row its
+// lookup said did not exist — the conflict's WHERE skips the whole
+// update, so the loser's status, secret, expiry, rotation state, and
+// even updated_at never land. Every legitimate write carries status
+// active and applies in full: a refresh, the healing retry over a
+// crashed handshake's pending row, and a pending-over-pending renewal.
+// A refresh does not adopt the grant. When the secret changes, the
 // replaced one moves into prev_secret with a grace window (SEP-3415
 // rotation: in-flight deliveries verify under either). Rotation
 // detection compares the deterministic secret_fingerprint, never the
@@ -122,11 +124,7 @@ func (s *Store) UpsertWebhookSubscription(ctx context.Context, sub *WebhookSubsc
 		ON CONFLICT(owner_account, url, event_name, arguments) DO UPDATE SET
 			secret     = excluded.secret,
 			secret_fingerprint = excluded.secret_fingerprint,
-			status     = CASE
-				WHEN webhook_subscriptions.status = 'active'
-				     AND excluded.status = 'pending'
-				THEN webhook_subscriptions.status
-				ELSE excluded.status END,
+			status     = excluded.status,
 			expires_at = excluded.expires_at,
 			updated_at = excluded.updated_at,
 			prev_secret = CASE
@@ -137,12 +135,16 @@ func (s *Store) UpsertWebhookSubscription(ctx context.Context, sub *WebhookSubsc
 				WHEN webhook_subscriptions.secret_fingerprint = excluded.secret_fingerprint
 				THEN webhook_subscriptions.prev_secret_expires
 				ELSE ? END
-		WHERE webhook_subscriptions.created_by_token IS NULL
+		WHERE (webhook_subscriptions.created_by_token IS NULL
 		   OR EXISTS (
 				SELECT 1 FROM tokens
 				WHERE tokens.id = webhook_subscriptions.created_by_token
 				  AND tokens.revoked_at IS NULL
-		   )`,
+		   ))
+		AND NOT (
+			webhook_subscriptions.status = 'active'
+			AND excluded.status = 'pending'
+		)`,
 		sub.ID, sub.OwnerAccount, sub.StreamID, sub.URL, sub.EventName, sub.Arguments,
 		stored, fp, sub.Status, formatTime(sub.ExpiresAt), formatTime(sub.CreatedAt), formatTime(sub.UpdatedAt),
 		createdBy,

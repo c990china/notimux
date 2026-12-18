@@ -130,15 +130,17 @@ func TestDeleteWebhookSubscriptionIfPending(t *testing.T) {
 	}
 }
 
-// TestUpsertPendingDoesNotDemoteActive pins the conflict clause (issue
-// #29): a stale first subscribe's pending upsert can land after a
-// sibling cache-hit call activated the same identity key — the caller's
-// status must not demote the live row, because pending rows are
-// invisible to the engine and the failed handshake's cleanup deletes a
-// pending grant. The CASE guards status only: the caller's secret still
-// lands. The inverse — an activating upsert over a pending row — stays
-// unguarded.
-func TestUpsertPendingDoesNotDemoteActive(t *testing.T) {
+// TestUpsertPendingRefusedOnActiveRow pins the conflict clause's
+// wholesale refusal (issues #29, #40): a stale first subscribe's
+// pending upsert can land after a sibling cache-hit call activated
+// the same identity key, and none of its terms may reach the live
+// row — not status, not secret, not expiry, not a rotation armed,
+// not even updated_at. The loser's failure cleanup keys on the
+// surviving active status. The legitimate writers stay unguarded: a
+// pending-over-pending renewal and the active-over-pending healing
+// retry take their callers' terms in full (an active-over-active
+// refresh is pinned by TestWebhookGrantAttributesCreator).
+func TestUpsertPendingRefusedOnActiveRow(t *testing.T) {
 	ctx := context.Background()
 	st := testStore(t)
 	acct, err := st.CreateAccount(ctx, "owner")
@@ -154,12 +156,13 @@ func TestUpsertPendingDoesNotDemoteActive(t *testing.T) {
 	}
 
 	// The stale first subscribe: same identity key, its own status
-	// pending — the conflict must keep the row active. The read-back
-	// carries the surviving status, which the caller's failure
-	// cleanup keys on.
+	// pending, its own secret, expiry, and clock — the conflict must
+	// refuse the whole write. The read-back carries the surviving
+	// row, which the caller's failure cleanup keys on.
 	stale := active
 	stale.Secret = "whsec_stale"
 	stale.Status = WebhookSubPending
+	stale.ExpiresAt = now.Add(48 * time.Hour)
 	stale.UpdatedAt = now.Add(time.Minute)
 	if err := st.UpsertWebhookSubscription(ctx, &stale, time.Hour); err != nil {
 		t.Fatalf("upsert stale: %v", err)
@@ -174,24 +177,60 @@ func TestUpsertPendingDoesNotDemoteActive(t *testing.T) {
 	if row.ID != active.ID || row.Status != WebhookSubActive {
 		t.Fatalf("row = id %s status %s, want the live grant undemoted", row.ID, row.Status)
 	}
-	if row.Secret != "whsec_stale" {
-		t.Fatalf("secret = %q, want the stale caller's (only status is guarded)", row.Secret)
+	if row.Secret != active.Secret {
+		t.Fatalf("secret = %q, want the winner's (the whole write is refused)", row.Secret)
+	}
+	if !row.ExpiresAt.Equal(active.ExpiresAt) {
+		t.Fatalf("expiry = %v, want the winner's %v", row.ExpiresAt, active.ExpiresAt)
+	}
+	if row.PrevSecret != "" || row.PrevSecretExpires != nil {
+		t.Fatalf("refused write armed a rotation: prev=%q expires=%v", row.PrevSecret, row.PrevSecretExpires)
+	}
+	if !row.UpdatedAt.Equal(active.UpdatedAt) {
+		t.Fatalf("updated_at = %v, want untouched %v", row.UpdatedAt, active.UpdatedAt)
 	}
 
-	// The inverse: an activating upsert over a pending row — the
-	// retry that heals a crashed handshake — is legitimate and stays
-	// on the unguarded branch.
+	// A renewal of a crashed handshake — pending over pending — takes
+	// its caller's terms: the sweeper's crash-recovery path depends
+	// on the fresh write landing.
+	crashed := newWebhookRow(acct.ID, "sub_crashed", WebhookSubPending, now, now)
+	if err := st.UpsertWebhookSubscription(ctx, &crashed, time.Hour); err != nil {
+		t.Fatalf("upsert crashed: %v", err)
+	}
+	renewal := crashed
+	renewal.Secret = "whsec_renewed"
+	renewal.ExpiresAt = now.Add(48 * time.Hour)
+	renewal.UpdatedAt = now.Add(time.Minute)
+	if err := st.UpsertWebhookSubscription(ctx, &renewal, time.Hour); err != nil {
+		t.Fatalf("upsert renewal: %v", err)
+	}
+	row, err = st.GetWebhookSubscriptionByKey(ctx, acct.ID, crashed.URL, crashed.EventName, crashed.Arguments)
+	if err != nil {
+		t.Fatalf("renewal row: %v", err)
+	}
+	if row.Status != WebhookSubPending || row.Secret != "whsec_renewed" || !row.ExpiresAt.Equal(now.Add(48*time.Hour)) {
+		t.Fatalf("renewal terms did not land: status %s secret %q expires %v",
+			row.Status, row.Secret, row.ExpiresAt)
+	}
+
+	// The healing retry — active over pending — is legitimate and
+	// takes its caller's terms in full.
 	pending := newWebhookRow(acct.ID, "sub_pending", WebhookSubPending, now, now)
 	if err := st.UpsertWebhookSubscription(ctx, &pending, time.Hour); err != nil {
 		t.Fatalf("upsert pending: %v", err)
 	}
 	healing := pending
+	healing.Secret = "whsec_healed"
+	healing.ExpiresAt = now.Add(72 * time.Hour)
 	healing.Status = WebhookSubActive
 	if err := st.UpsertWebhookSubscription(ctx, &healing, time.Hour); err != nil {
 		t.Fatalf("upsert healing: %v", err)
 	}
 	if healing.Status != WebhookSubActive {
 		t.Fatalf("healing upsert read back %q", healing.Status)
+	}
+	if healing.Secret != "whsec_healed" || !healing.ExpiresAt.Equal(now.Add(72*time.Hour)) {
+		t.Fatalf("healing terms did not land: secret %q expires %v", healing.Secret, healing.ExpiresAt)
 	}
 }
 

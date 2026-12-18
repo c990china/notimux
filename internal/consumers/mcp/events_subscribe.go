@@ -413,8 +413,12 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 
 	// The row read back here is the surviving one when this call's
 	// upsert lost the race to a sibling's activation: the conflict
-	// clause kept its active status, and the failure cleanup below
-	// keys on that status.
+	// clause refused the pending write wholesale, so the failure
+	// cleanup below keys on the surviving active status. A SUCCESSFUL
+	// stale call is then a no-op answered with the winner's terms —
+	// its own secret and TTL are ignored, the wart #40's narrow guard
+	// accepts (the response reports the surviving row, so it never
+	// lies about what is live).
 	if !verified && !refresh && testBeforeSubscribeUpsert != nil {
 		testBeforeSubscribeUpsert()
 	}

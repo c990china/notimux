@@ -2,10 +2,14 @@ package store
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -145,13 +149,116 @@ func TestKeyFileLifecycle(t *testing.T) {
 		t.Fatalf("reload mismatch: %v", err)
 	}
 
-	// A garbage key file errors instead of silently replacing secrets.
+	// A garbage key file errors instead of silently replacing secrets,
+	// and its bytes survive the refusal.
 	if err := os.WriteFile(keyPath, []byte("garbage"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := loadOrCreateKey(keyPath); err == nil {
 		t.Fatal("garbage key file should error")
 	}
+	got, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "garbage" {
+		t.Fatalf("garbage key file was modified: %q", got)
+	}
+}
+
+// Simultaneous first starts must converge on one key: O_EXCL decides
+// the winner, everyone else reads the winner's file.
+func TestKeyFileExclusiveCreate(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "n.key")
+
+	const creators = 8
+	keys := make([][]byte, creators)
+	errs := make([]error, creators)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range creators {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			keys[i], errs[i] = loadOrCreateKey(keyPath)
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	for i := range creators {
+		if errs[i] != nil {
+			t.Fatalf("creator %d: %v", i, errs[i])
+		}
+		if string(keys[i]) != string(keys[0]) {
+			t.Fatalf("creator %d got a different key", i)
+		}
+	}
+
+	b, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(b)))
+	if err != nil || len(key) != 32 || string(key) != string(keys[0]) {
+		t.Fatalf("key file does not hold the shared key: %q, %v", b, err)
+	}
+	info, err := os.Stat(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("key file perms = %v, want 0600", info.Mode().Perm())
+	}
+}
+
+// A symlink planted at the key path before first start is refused, not
+// followed — neither written through nor adopted as the key.
+func TestKeyFileSymlinkRefused(t *testing.T) {
+	t.Run("dangling", func(t *testing.T) {
+		dir := t.TempDir()
+		keyPath := filepath.Join(dir, "n.key")
+		target := filepath.Join(dir, "no-such-file")
+		if err := os.Symlink(target, keyPath); err != nil {
+			t.Skipf("symlinks unsupported: %v", err)
+		}
+		if _, err := loadOrCreateKey(keyPath); err == nil {
+			t.Fatal("dangling symlink at key path should be refused")
+		}
+		if _, err := os.Lstat(keyPath); err != nil {
+			t.Fatalf("key path no longer a symlink: %v", err)
+		}
+		if _, err := os.Stat(target); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("symlink target was created: %v", err)
+		}
+	})
+
+	t.Run("existing valid target", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "real.key")
+		encoded := base64.StdEncoding.EncodeToString(make([]byte, 32)) + "\n"
+		if err := os.WriteFile(target, []byte(encoded), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		keyPath := filepath.Join(dir, "n.key")
+		if err := os.Symlink(target, keyPath); err != nil {
+			t.Skipf("symlinks unsupported: %v", err)
+		}
+		// The old read-then-WriteFile path would have followed the
+		// link and adopted these bytes as the key.
+		if _, err := loadOrCreateKey(keyPath); err == nil {
+			t.Fatal("symlink to a valid key should be refused")
+		}
+		got, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != string(encoded) {
+			t.Fatalf("symlink target was modified: %q", got)
+		}
+	})
 }
 
 func TestWithSecretKeyValidation(t *testing.T) {

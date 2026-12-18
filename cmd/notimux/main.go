@@ -95,6 +95,7 @@ func serve(args []string) error {
 	dbPath := fs.String("db", cfg.DBPath, "SQLite database file")
 	natsURL := fs.String("nats-url", cfg.NATSURL, "external NATS URL; empty runs an embedded server")
 	jsDir := fs.String("jsdir", cfg.JSDir, "embedded JetStream storage directory")
+	secretKeyFile := fs.String("secret-key-file", cfg.SecretKeyFile, "AES-256-GCM key file for stored secrets (auto-generated, 0600 on first start); the default follows NOTIMUX_SECRET_KEY_FILE, else the env DB name — deliberately not the --db flag's path (issue #7): pin it when --db moves, and verify key_file at startup")
 	invite := fs.String("invite-code", cfg.InviteCode, "registration invite code; empty means open registration")
 	feeds := fs.Bool("feeds", cfg.FeedsEnabled, "serve per-stream RSS feeds at /feeds/{id}.rss (default on)")
 	maxPushStreams := fs.Int64("max-push-streams", cfg.MaxPushStreams, "concurrent events/stream cap per principal — a runaway guard far above honest use (default 64, minimum 3)")
@@ -112,6 +113,10 @@ func serve(args []string) error {
 		return fmt.Errorf("unknown argument %q — did you mean --addr?", fs.Arg(0))
 	}
 	cfg.Addr, cfg.BaseURL, cfg.DBPath = *addr, *baseURL, *dbPath
+	// --db does NOT re-point the key (issue #7): the default stays
+	// env-derived for compatibility, so the flag is where the key's
+	// location is pinned — the deploy image passes it beside --db.
+	cfg.SecretKeyFile = *secretKeyFile
 	cfg.NATSURL, cfg.JSDir, cfg.InviteCode = *natsURL, *jsDir, *invite
 	cfg.FeedsEnabled = *feeds
 	cfg.MaxPushStreams = *maxPushStreams

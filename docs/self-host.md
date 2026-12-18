@@ -27,7 +27,7 @@ steps over REST (`POST /v1/agents`, `POST /v1/streams`).
 | `NOTIMUX_BASE_URL` | `--base-url` | `http://localhost:8080` | externally reachable base; webhook URLs are built from it |
 | `NOTIMUX_DB` | `--db` | `notimux.db` | SQLite file |
 | `NOTIMUX_SECRET_KEY` | — | — | base64 of 32 bytes; overrides the key file |
-| `NOTIMUX_SECRET_KEY_FILE` | — | `<db>.key` | AES-256-GCM key for stored secrets (auto-generated, 0600). No flag — env only |
+| `NOTIMUX_SECRET_KEY_FILE` | `--secret-key-file` | `<env db>.key` | AES-256-GCM key for stored secrets (auto-generated, 0600). The default follows the env DB name, not `--db` — pin it when `--db` moves |
 | `NOTIMUX_NATS_URL` | `--nats-url` | embedded | external NATS cluster URL; empty runs one in-process |
 | `NOTIMUX_JSDIR` | `--jsdir` | `jetstream` | JetStream storage dir |
 | `NOTIMUX_INVITE_CODE` | `--invite-code` | open | gates registration when set |
@@ -55,12 +55,13 @@ encrypted with the key file's AES-256-GCM key. **A database restored
 without its key cannot decrypt them.** Back up the two together; the
 container entrypoint pins both under `/data` for exactly this reason.
 
-Known quirk (issue #7): `--db` does **not** re-point the key file.
-Its default path is derived from the env default DB name, not the
-effective flag, and there is no `--secret-key-file` flag. Set
-`NOTIMUX_SECRET_KEY_FILE` whenever you pass `--db` somewhere unusual.
-The startup log shows `key_file` — the resolved path — before any
-secrets land in it. The container entrypoint pins both under `/data`.
+Known quirk (issue #7), kept deliberately: `--db` does **not** re-point
+the key file — the default stays derived from the env DB name, because
+silently moving it would look like a missing key and mint a new one,
+stranding the old ciphertext. The flag exists instead: pass
+`--secret-key-file` beside your `--db` (or `NOTIMUX_SECRET_KEY_FILE`),
+mount the key with the data, and check `key_file` in the startup log —
+the resolved path, printed before any secret lands in it.
 
 ## Feeds (`/feeds/{stream_id}.rss`)
 
@@ -130,8 +131,9 @@ internet:
    NATS is `DontListen: true` — no TCP port exists at all, so there's
    nothing to firewall; the caution about publishing 4222 applies to
    the external-NATS SaaS shape only.)
-4. **Set `NOTIMUX_SECRET_KEY_FILE`** if you pass a non-default `--db`.
-   There is no `--secret-key-file` flag. The startup log shows
+4. **Pin the key beside the data**: pass `--secret-key-file` next to
+   your `--db` (the deploy image's entrypoint already pins both under
+   `/data`) or set `NOTIMUX_SECRET_KEY_FILE`. The startup log shows
    `key_file` — verify that path before handing out invite codes.
 5. **Back up both files together** (DB + key) and test a restore
    before you depend on it.

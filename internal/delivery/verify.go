@@ -72,7 +72,10 @@ func VerifyCallback(ctx context.Context, client *http.Client, url, subID string,
 	if merr != nil {
 		return merr
 	}
-	id, err := MintID("ver_", 16)
+	// The webhook-id is the spec's msg_<type>_<random> form (issue
+	// #14): the handshake is a delivery like any other, its type is
+	// verification.
+	id, err := MintID("msg_verification_", 16)
 	if err != nil {
 		return err
 	}

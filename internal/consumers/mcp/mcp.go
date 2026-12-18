@@ -162,7 +162,6 @@ func New(opts Options) *Server {
 			retry:   retry,
 			tick:    tick,
 			lastSeq: make(map[string]int64),
-			msgIDs:  make(map[string]string),
 		}
 		s.registerEventsSubscribe()
 	}

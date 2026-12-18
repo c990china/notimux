@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -611,5 +612,71 @@ func TestTokenRevokedDoesNotTouchUsage(t *testing.T) {
 	revoked, err = st.TokenRevoked(ctx, tok.ID)
 	if err != nil || !revoked {
 		t.Fatalf("revoked token: revoked=%v err=%v", revoked, err)
+	}
+}
+
+// TestWebhookMsgIDLifecycle pins the message-identity store (issue #14,
+// migration 0008): the per-(subscription, position) webhook-id — its
+// read/ensure/sweep contract and the cascade that ties its lifetime to
+// the subscription row.
+func TestWebhookMsgIDLifecycle(t *testing.T) {
+	ctx := context.Background()
+	st := testStore(t)
+	acct, err := st.CreateAccount(ctx, "msgids-owner")
+	if err != nil {
+		t.Fatalf("account: %v", err)
+	}
+	row := newWebhookRow(acct.ID, "sub_msgids", WebhookSubActive, time.Now(), time.Now())
+	if err := st.UpsertWebhookSubscription(ctx, &row, time.Hour); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+
+	// Unminted reads as not-found — the engine's mint trigger.
+	if _, err := st.WebhookMsgID(ctx, row.ID, 1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unminted read = %v, want ErrNotFound", err)
+	}
+
+	// The first mint persists and reads back.
+	id, err := st.EnsureWebhookMsgID(ctx, row.ID, 1, "msg_first")
+	if err != nil || id != "msg_first" {
+		t.Fatalf("ensure first = %q, %v; want msg_first", id, err)
+	}
+	if got, err := st.WebhookMsgID(ctx, row.ID, 1); err != nil || got != "msg_first" {
+		t.Fatalf("read back = %q, %v; want msg_first", got, err)
+	}
+
+	// A concurrent first attempt's mint loses the insert race and
+	// adopts the winner: both callers of one message agree on one id.
+	id, err = st.EnsureWebhookMsgID(ctx, row.ID, 1, "msg_second")
+	if err != nil || id != "msg_first" {
+		t.Fatalf("ensure conflict = %q, %v; want the surviving msg_first", id, err)
+	}
+
+	// The floor sweep reclaims at-or-below, never above.
+	for _, seq := range []int64{2, 3} {
+		if _, err := st.EnsureWebhookMsgID(ctx, row.ID, seq, fmt.Sprintf("msg_%d", seq)); err != nil {
+			t.Fatalf("ensure seq %d: %v", seq, err)
+		}
+	}
+	if err := st.DeleteWebhookMsgIDsAtOrBelow(ctx, row.ID, 2); err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if _, err := st.WebhookMsgID(ctx, row.ID, 1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("seq 1 survived the floor sweep: %v", err)
+	}
+	if _, err := st.WebhookMsgID(ctx, row.ID, 2); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("seq 2 survived the floor sweep: %v", err)
+	}
+	if got, err := st.WebhookMsgID(ctx, row.ID, 3); err != nil || got != "msg_3" {
+		t.Fatalf("seq 3 = %q, %v; want msg_3 above the floor", got, err)
+	}
+
+	// The cascade: ids die with the subscription row, every teardown
+	// path, atomically.
+	if err := st.DeleteWebhookSubscription(ctx, row.ID); err != nil {
+		t.Fatalf("delete subscription: %v", err)
+	}
+	if _, err := st.WebhookMsgID(ctx, row.ID, 3); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("id rows survived the subscription row: %v", err)
 	}
 }

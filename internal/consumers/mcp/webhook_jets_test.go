@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -275,4 +277,205 @@ func TestWebhookReplayFromCursorOverJetStream(t *testing.T) {
 			t.Fatalf("evt_jet_d cursor = seq %d (%v), want 3 — the broker's advanced ack floor", seq, derr)
 		}
 	}
+}
+
+// TestWebhookMsgIDStableAcrossRestart is issue #14's acceptance case:
+// a delivery fails and its webhook-id persists keyed (subscription,
+// position); the process restarts — same JetStream store, same SQLite
+// file — and the broker's redelivery carries the SAME webhook-id, so a
+// receiver deduping on webhook-id cannot double-process the retry.
+// Same-process reuse was already pinned (TestWebhookRetryThenSuccess);
+// this is the restart half, over the real broker rather than memtest,
+// whose state dies with the process by design.
+func TestWebhookMsgIDStableAcrossRestart(t *testing.T) {
+	// One pair of files shared by both "processes": the broker's
+	// store and the metadata store are the restart's entire contract.
+	root := t.TempDir()
+	jsDir, dbFile := root+"/js", root+"/test.db"
+
+	// The receiver outlives both processes, failing evt_restart until
+	// process 2 is up — any attempt that slips in during a slow
+	// teardown is harmless: it fails too, under the same id.
+	recv := newDeliveryReceiver()
+	var allowSuccess atomic.Bool
+	recv.failPolicy = func(id string, _ int) int {
+		if id == "evt_restart" && !allowSuccess.Load() {
+			return http.StatusInternalServerError
+		}
+		return http.StatusOK
+	}
+	rs := httptest.NewTLSServer(recv)
+	t.Cleanup(rs.Close)
+
+	secretString := testWhsec(t)
+	secret, err := delivery.DecodeSecret(secretString)
+	if err != nil {
+		t.Fatalf("decode secret: %v", err)
+	}
+
+	// Process 1: the backoff is long so the retry is armed (the Nak
+	// schedules it on the broker) but never fires before the teardown
+	// completes — no in-flight POST races the shutdown.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	b1, err := bus.RunEmbedded(jsDir, bus.Config{
+		RetentionAge:      time.Hour,
+		RetentionMaxBytes: 1 << 20,
+	})
+	if err != nil {
+		t.Fatalf("embedded bus: %v", err)
+	}
+	st, err := store.OpenSQLite(ctx1, dbFile)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if err := st.Migrate(ctx1); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	srv1 := New(Options{
+		Store: st,
+		Log:   b1,
+		Streams: streams.New(streams.Options{
+			Store:    st,
+			Log:      b1,
+			Registry: ingest.NewRegistry(ingest.GitHubAdapter{}, ingest.StripeAdapter{}, ingest.SWHAdapter{}, ingest.GenericAdapter{}),
+			BaseURL:  "https://hooks.example.com",
+			Logger:   noopLogger(),
+		}),
+		Version:             "test",
+		Logger:              noopLogger(),
+		AdvertiseEvents:     true,
+		Queue:               b1,
+		WebhookAllowPrivate: true,
+		WebhookTLS:          &tls.Config{InsecureSkipVerify: true},
+		DeliveryTick:        10 * time.Millisecond,
+		DeliveryRetryBackoff: func(int64) time.Duration {
+			return 5 * time.Second
+		},
+	})
+	srv1.StartDeliveryEngine(ctx1)
+	ts1 := httptest.NewServer(srv1.Handler())
+
+	_, streamID, token := streamWithSource(t, st, "github")
+	cs := subscribeClient(ctx1, t, ts1.URL, token)
+	res := mustSubscribe(ctx1, t, cs, "github.webhook", streamID, rs.URL, secretString, nil)
+
+	env := &core.Envelope{
+		StreamID:   streamID,
+		EventID:    "evt_restart",
+		ReceivedAt: time.Now().UTC(),
+		Blob:       []byte(`{"n":"restart"}`),
+		Meta:       map[string]string{"X-Github-Event": "push"},
+	}
+	if err := b1.Append(ctx1, env); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+
+	waitFor(t, 10*time.Second, "the failing first attempt", func() bool {
+		return recv.attemptsFor("evt_restart") == 1
+	})
+	// The failure's receipt is written after the Nak — waiting for it
+	// means the redelivery timer is armed on the broker and the engine
+	// is idle on this message.
+	waitFor(t, 10*time.Second, "the failure recorded on the grant", func() bool {
+		sub, err := st.GetWebhookSubscription(ctx1, res.ID)
+		return err == nil && sub.LastError != nil
+	})
+
+	// The restart: engine context, MCP surface, broker, store. The
+	// broker's Drain flushes the Nak before its shutdown.
+	cancel1()
+	ts1.Close()
+	if err := b1.Close(); err != nil {
+		t.Fatalf("close broker: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	// Process 2: same JetStream dir (stream, durable consumer, and
+	// the pending message recover), same SQLite file (the grant and
+	// its persisted message id) — and the receiver now accepts. No
+	// subscribe: the engine pass finds the row on its own.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	t.Cleanup(cancel2)
+	b2, err := bus.RunEmbedded(jsDir, bus.Config{
+		RetentionAge:      time.Hour,
+		RetentionMaxBytes: 1 << 20,
+	})
+	if err != nil {
+		t.Fatalf("embedded bus (restart): %v", err)
+	}
+	t.Cleanup(func() { _ = b2.Close() })
+	st2, err := store.OpenSQLite(ctx2, dbFile)
+	if err != nil {
+		t.Fatalf("open store (restart): %v", err)
+	}
+	t.Cleanup(func() { _ = st2.Close() })
+	if err := st2.Migrate(ctx2); err != nil { // a no-op re-run — the production startup shape
+		t.Fatalf("migrate (restart): %v", err)
+	}
+	srv2 := New(Options{
+		Store: st2,
+		Log:   b2,
+		Streams: streams.New(streams.Options{
+			Store:    st2,
+			Log:      b2,
+			Registry: ingest.NewRegistry(ingest.GitHubAdapter{}, ingest.StripeAdapter{}, ingest.SWHAdapter{}, ingest.GenericAdapter{}),
+			BaseURL:  "https://hooks.example.com",
+			Logger:   noopLogger(),
+		}),
+		Version:              "test",
+		Logger:               noopLogger(),
+		AdvertiseEvents:      true,
+		Queue:                b2,
+		WebhookAllowPrivate:  true,
+		WebhookTLS:           &tls.Config{InsecureSkipVerify: true},
+		DeliveryTick:         10 * time.Millisecond,
+		DeliveryRetryBackoff: func(int64) time.Duration { return 50 * time.Millisecond },
+	})
+	srv2.StartDeliveryEngine(ctx2)
+
+	allowSuccess.Store(true)
+	waitFor(t, 15*time.Second, "the redelivered message accepted after restart", func() bool {
+		for _, p := range recv.eventPosts() {
+			if p.Key == "evt_restart" && p.Status == http.StatusOK {
+				return true
+			}
+		}
+		return false
+	})
+
+	// #14: every attempt of this message — pre- and post-restart —
+	// carries ONE webhook-id, while the body's eventId stays the
+	// stable key it always was: identity survives the restart and is
+	// never derived from the event.
+	posts := recv.eventPosts()
+	if len(posts) < 2 {
+		t.Fatalf("posts = %d, want the failed attempt plus the retried success", len(posts))
+	}
+	first := posts[0].ID
+	if first == "" {
+		t.Fatal("webhook-id missing on the first attempt")
+	}
+	for i, p := range posts {
+		if p.ID != first {
+			t.Fatalf("post %d webhook-id = %q, want %q — identity must survive the restart", i, p.ID, first)
+		}
+		if p.Key != "evt_restart" {
+			t.Fatalf("post %d eventId = %q, want evt_restart", i, p.Key)
+		}
+	}
+	verifyPostSig(t, secret, posts[len(posts)-1])
+
+	// The id was persisted, and resolution reclaims it: the floor
+	// passes the position and the pass's sweep takes the row — the
+	// table never leaks a resolved delivery.
+	waitFor(t, 10*time.Second, "the broker floor past the delivered position", func() bool {
+		wm, werr := b2.Watermark(ctx2, streamID, res.ID)
+		return werr == nil && wm >= 1
+	})
+	waitFor(t, 10*time.Second, "the persisted msg id reclaimed", func() bool {
+		_, err := st2.WebhookMsgID(ctx2, res.ID, 1)
+		return errors.Is(err, store.ErrNotFound)
+	})
 }

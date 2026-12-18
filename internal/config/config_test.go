@@ -37,8 +37,34 @@ func TestFromEnvDefaults(t *testing.T) {
 	if c.TrustedProxiesRaw != "" || c.TrustedProxies != nil {
 		t.Fatalf("trusted proxies should default empty: %+v", c.TrustedProxies)
 	}
+	if c.ConformanceOperatorsRaw != "" || c.ConformanceOperators != nil {
+		t.Fatalf("conformance operators should default empty: %+v", c.ConformanceOperators)
+	}
 	if !c.FeedsEnabled {
 		t.Fatal("FeedsEnabled should default on — the feed is a feature, not an opt-in")
+	}
+}
+
+func TestConformanceOperatorsParse(t *testing.T) {
+	// Comma-separated account IDs: trimmed, empties dropped, raw kept
+	// as configured. IDs are opaque — an unknown one simply never
+	// matches a caller.
+	t.Setenv("NOTIMUX_CONFORMANCE_OPERATORS", " acct_aaaa ,,acct_bbbb, acct_cccc ")
+	c, err := FromEnv()
+	if err != nil {
+		t.Fatalf("FromEnv: %v", err)
+	}
+	want := []string{"acct_aaaa", "acct_bbbb", "acct_cccc"}
+	if len(c.ConformanceOperators) != len(want) {
+		t.Fatalf("operators = %v, want %v", c.ConformanceOperators, want)
+	}
+	for i := range want {
+		if c.ConformanceOperators[i] != want[i] {
+			t.Fatalf("operators = %v, want %v", c.ConformanceOperators, want)
+		}
+	}
+	if c.ConformanceOperatorsRaw != " acct_aaaa ,,acct_bbbb, acct_cccc " {
+		t.Fatalf("raw = %q, want the string as configured", c.ConformanceOperatorsRaw)
 	}
 }
 

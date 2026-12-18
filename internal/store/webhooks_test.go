@@ -893,11 +893,12 @@ func TestWebhookMsgIDLifecycle(t *testing.T) {
 	}
 }
 
-// TestCountWebhookSubscriptionsExcludesPending pins what the
-// per-account cap counts (issue #13): the rows that actually cost a
-// delivery consumer. A pending row never provisioned — provisioning
-// follows verification — does not count.
-func TestCountWebhookSubscriptionsExcludesPending(t *testing.T) {
+// TestCountWebhookSubscriptionsCountsPending pins what the per-account
+// cap counts (issue #13 review): every row the account holds, pending
+// included — an in-flight first subscribe is about to cost a consumer,
+// which is the guard's whole concern, and filtering pending let caller
+// concurrency overshoot inside one handshake window.
+func TestCountWebhookSubscriptionsCountsPending(t *testing.T) {
 	ctx := context.Background()
 	st := testStore(t)
 	acct, err := st.CreateAccount(ctx, "cap-owner")
@@ -914,7 +915,7 @@ func TestCountWebhookSubscriptionsExcludesPending(t *testing.T) {
 		t.Fatalf("upsert pending: %v", err)
 	}
 	n, err := st.CountWebhookSubscriptionsByOwner(ctx, acct.ID)
-	if err != nil || n != 1 {
-		t.Fatalf("count = %d, %v; want 1 — the pending row costs no consumer", n, err)
+	if err != nil || n != 2 {
+		t.Fatalf("count = %d, %v; want 2 — a pending row is a consumer about to exist", n, err)
 	}
 }

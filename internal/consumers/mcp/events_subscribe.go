@@ -454,13 +454,16 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 	refresh := kerr == nil
 
 	// The per-account cap (issue #13): only a FIRST subscribe mints a
-	// new consumer-shaped row — a refresh addresses a live grant and is
-	// never refused for the cap, so an existing instance over the
-	// ceiling keeps working and only new keys are turned away. The
-	// check precedes the handshake and any store write: no receiver
-	// contact, no pending row to clean up. Check-then-act can race two
-	// concurrent first subscribes past the count by one — a runaway
-	// guard, not accounting.
+	// new row — a refresh addresses one the cap already counts and is
+	// never refused, so an existing instance over the ceiling keeps
+	// working and only new keys are turned away. The check precedes
+	// the handshake and any store write: no receiver contact, no
+	// pending row to clean up. The count includes pending rows — an
+	// in-flight first subscribe is about to cost a consumer, the
+	// guard's whole concern — so the hole caller concurrency opened
+	// inside one handshake window collapses to the microsecond
+	// check-then-act gap: concurrent first subscribes can still slip
+	// one past each other, a runaway guard, not accounting.
 	if !refresh && s.opts.MaxWebhookSubscriptions > 0 {
 		n, cerr := s.opts.Store.CountWebhookSubscriptionsByOwner(ctx, owner.ID)
 		if cerr != nil {

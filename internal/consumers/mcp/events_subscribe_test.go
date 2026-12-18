@@ -1403,6 +1403,35 @@ func TestWebhookSubscriptionCap(t *testing.T) {
 	_, streamID2, token2 := streamWithSource(t, st, "github")
 	cs2 := subscribeClient(ctx, t, ts.URL, token2)
 	mustSubscribe(ctx, t, cs2, "github.webhook", streamID2, rs.URL+"/four", secretString, nil)
+
+	// The review's exploit window, pinned closed: a pending row — an
+	// in-flight first subscribe — counts against the cap. Seed one
+	// directly (the sweeper tests' row shape; no handshake, no
+	// consumer) and a new first subscribe is refused while it is
+	// still in flight, instead of sailing past with three active rows
+	// and an unbounded handshake window.
+	now := time.Now()
+	seeded := store.WebhookSubscription{
+		ID:           "sub_cap_seeded",
+		OwnerAccount: acct.ID,
+		StreamID:     streamID,
+		URL:          rs.URL + "/inflight",
+		EventName:    "github.webhook",
+		Arguments:    string(pollArgs(streamID)),
+		Secret:       secretString,
+		Status:       store.WebhookSubPending,
+		ExpiresAt:    now.Add(time.Hour),
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	if err := st.UpsertWebhookSubscription(ctx, &seeded, time.Hour); err != nil {
+		t.Fatalf("upsert seeded pending row: %v", err)
+	}
+	_, err = subWithOpts(ctx, t, cs, "github.webhook", streamID, rs.URL+"/five", secretString, nil)
+	var pend *jsonrpc.Error
+	if !errors.As(err, &pend) || pend.Code != -32025 {
+		t.Fatalf("first subscribe with a pending row in flight = %v, want -32025 — the pending row counts", err)
+	}
 }
 
 // TestVerifyHostsPacing pins the per-host verification bucket (issue

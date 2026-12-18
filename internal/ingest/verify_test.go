@@ -404,6 +404,62 @@ func TestGenericVerify(t *testing.T) {
 	}
 }
 
+// TestGenericVerifyRotationGrace pins issue #18: a just-rotated generic
+// stream still verifies its previous token until the grace ends — the
+// same cutover cushion the signed adapters give their senders. The
+// within-grace config comes from the adapter's own Rotate, so the test
+// is about the stream a client just rotated, not a hand-built shape.
+func TestGenericVerifyRotationGrace(t *testing.T) {
+	ctx := context.Background()
+	req := ConfigureRequest{StreamID: "strm_gr", BaseURL: "https://h.example.com"}
+	r1, err := (GenericAdapter{}).Configure(ctx, req)
+	if err != nil {
+		t.Fatalf("configure: %v", err)
+	}
+	rot, err := (GenericAdapter{}).Rotate(ctx, r1.IngestConfig, req)
+	if err != nil {
+		t.Fatalf("rotate: %v", err)
+	}
+	body := []byte(`hello`)
+
+	// The previous token passes within the grace, on both transports
+	// the current token serves.
+	oldBearer := Delivery{Header: http.Header{"Authorization": {"Bearer " + r1.Secret}}, Body: body}
+	if err := (GenericAdapter{}).Verify(ctx, rot.IngestConfig, oldBearer); err != nil {
+		t.Fatalf("previous token should pass within the grace window: %v", err)
+	}
+	oldQuery := Delivery{Query: url.Values{"token": {r1.Secret}}, Body: body}
+	if err := (GenericAdapter{}).Verify(ctx, rot.IngestConfig, oldQuery); err != nil {
+		t.Fatalf("previous token should pass on the query transport within the grace window: %v", err)
+	}
+
+	// The new token passes, as ever.
+	newBearer := Delivery{Header: http.Header{"Authorization": {"Bearer " + rot.Secret}}, Body: body}
+	if err := (GenericAdapter{}).Verify(ctx, rot.IngestConfig, newBearer); err != nil {
+		t.Fatalf("current token should pass: %v", err)
+	}
+
+	// A token that is neither current nor previous never passes,
+	// grace or not.
+	other := Delivery{Header: http.Header{"Authorization": {"Bearer tok-neither"}}, Body: body}
+	if err := (GenericAdapter{}).Verify(ctx, rot.IngestConfig, other); err == nil {
+		t.Fatal("a foreign token passed inside the grace window")
+	}
+
+	// After the grace expires, only the current token passes.
+	expired, _ := json.Marshal(genericConfig{
+		Token:       rot.Secret,
+		PrevToken:   r1.Secret,
+		PrevExpires: time.Now().Add(-time.Minute),
+	})
+	if err := (GenericAdapter{}).Verify(ctx, expired, oldBearer); err == nil {
+		t.Fatal("previous token should fail after the grace window")
+	}
+	if err := (GenericAdapter{}).Verify(ctx, expired, newBearer); err != nil {
+		t.Fatalf("current token should still pass after the grace window: %v", err)
+	}
+}
+
 // TestMetaCasingInsensitive pins the header-lookup contract: providers
 // send mixed-case headers, net/http canonicalizes both ends, and the
 // adapter allowlists must find them regardless.

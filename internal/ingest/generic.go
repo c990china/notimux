@@ -105,8 +105,10 @@ func (a GenericAdapter) Status(raw json.RawMessage) (map[string]any, error) {
 }
 
 // Verify checks the shared token: `Authorization: Bearer <t>` or
-// `?token=<t>`, compared in constant time (ROADMAP.md §8). A delivery
-// with no token is accepted only when the owner set
+// `?token=<t>`, compared in constant time (ROADMAP.md §8). Within the
+// rotation grace window, the previous token is also accepted — the
+// same cutover cushion the signed adapters give their senders. A
+// delivery with no token is accepted only when the owner set
 // accept_unauthenticated. An empty token without that flag is rejected.
 func (a GenericAdapter) Verify(_ context.Context, raw json.RawMessage, d Delivery) error {
 	cfg, err := decodeConfig[genericConfig](raw)
@@ -126,6 +128,13 @@ func (a GenericAdapter) Verify(_ context.Context, raw json.RawMessage, d Deliver
 		}
 	}
 	if !equalSecret(provided, cfg.Token) {
+		// A rotated-out token still passes through its grace
+		// window (issue #18), the guard shape the signed adapters
+		// use: prev present, window open, constant-time compare.
+		if cfg.PrevToken != "" && time.Now().Before(cfg.PrevExpires) &&
+			equalSecret(provided, cfg.PrevToken) {
+			return nil
+		}
 		return ErrBadDelivery
 	}
 	return nil

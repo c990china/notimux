@@ -39,7 +39,9 @@ func newWebhookStack(t *testing.T, relaxGuard bool) (*httptest.Server, *store.St
 // encryption enabled when key is non-nil — the production store
 // configuration, which rotation tests must not skip: the sealed path is
 // where a ciphertext comparison silently wiped the grace (issue #10).
-func newWebhookStackWithKey(t *testing.T, relaxGuard bool, key []byte) (*httptest.Server, *store.Store, *logtest.Mem, *memtest.Mem, *Server) {
+// The variadic mutators let a test adjust Options (the subscription
+// cap, issue #13) without disturbing the shared default stack.
+func newWebhookStackWithKey(t *testing.T, relaxGuard bool, key []byte, mutators ...func(*Options)) (*httptest.Server, *store.Store, *logtest.Mem, *memtest.Mem, *Server) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -77,6 +79,9 @@ func newWebhookStackWithKey(t *testing.T, relaxGuard bool, key []byte) (*httptes
 		WebhookTLS:           &tls.Config{InsecureSkipVerify: true}, // test receivers are self-signed
 		DeliveryTick:         5 * time.Millisecond,
 		DeliveryRetryBackoff: func(int64) time.Duration { return 2 * time.Millisecond },
+	}
+	for _, mutate := range mutators {
+		mutate(&opts)
 	}
 	srv := New(opts)
 	srv.StartDeliveryEngine(ctx)
@@ -271,11 +276,19 @@ func TestWebhookDeliveryEndToEnd(t *testing.T) {
 	})
 
 	posts := recv.eventPosts()
-	wantIDs := []string{"evt_alpha", "evt_beta"}
+	if len(posts) != 2 {
+		t.Fatalf("posts = %d, want 2", len(posts))
+	}
+	// The pool (#13) posts one batch's dues concurrently: alpha and
+	// beta may arrive in either order — pin the set, never the
+	// sequence.
+	if (posts[0].Key == "evt_alpha") == (posts[1].Key == "evt_alpha") {
+		t.Fatalf("dedup keys = %q, %q, want evt_alpha and evt_beta", posts[0].Key, posts[1].Key)
+	}
+	// Each event's own log position, for the per-body checks below.
+	position := map[string]int64{"evt_alpha": 1, "evt_beta": 2}
 	for i, p := range posts {
-		if p.Key != wantIDs[i] {
-			t.Fatalf("post %d dedup key = %q, want %q", i, p.Key, wantIDs[i])
-		}
+		pos := position[p.Key]
 		if p.SubID != res.ID {
 			t.Fatalf("post %d subscription id = %q, want %q", i, p.SubID, res.ID)
 		}
@@ -285,10 +298,10 @@ func TestWebhookDeliveryEndToEnd(t *testing.T) {
 		if err := json.Unmarshal(p.Body, &body); err != nil {
 			t.Fatalf("post %d body: %v", i, err)
 		}
-		if body.EventID != wantIDs[i] || body.Name != "github.webhook" {
+		if body.EventID != p.Key || body.Name != "github.webhook" {
 			t.Fatalf("post %d body = %+v", i, body)
 		}
-		if body.Data.Body["n"] != wantIDs[i] {
+		if body.Data.Body["n"] != p.Key {
 			t.Fatalf("post %d data.body = %v", i, body.Data.Body)
 		}
 		// #9: the body cursor is the watermark, never the event's own
@@ -296,8 +309,8 @@ func TestWebhookDeliveryEndToEnd(t *testing.T) {
 		// being delivered — the ack floor cannot cover an event still
 		// being attempted.
 		seq, err := decodePollCursor(body.Cursor, streamID)
-		if err != nil || seq >= int64(i+1) {
-			t.Fatalf("post %d cursor decodes to seq %d (%v), want it behind %d", i, seq, err, i+1)
+		if err != nil || seq >= pos {
+			t.Fatalf("post %d cursor decodes to seq %d (%v), want it behind %d", i, seq, err, pos)
 		}
 	}
 
@@ -627,8 +640,11 @@ func TestWebhookGapOnEviction(t *testing.T) {
 // TestWebhookOrderTolerance is the out-of-order chaos case (ROADMAP.md
 // §12): a Nak'd first event redelivers after the second event has
 // already been delivered. Receivers reconcile by cursor/eventId, and
-// the receiver harness proves the ordering actually inverts — with
-// every post still individually signed and cursor-bearing.
+// the receiver harness proves the retry inverts order — with every
+// post still individually signed and cursor-bearing. Since the POST
+// pool (#13) one batch's attempts are concurrent, the test pins the
+// inversion (the retry arrives after evt_second), not the batch's
+// internal arrival order.
 func TestWebhookOrderTolerance(t *testing.T) {
 	ctx := context.Background()
 	ts, st, log, _, _ := newWebhookStack(t, true)
@@ -660,10 +676,14 @@ func TestWebhookOrderTolerance(t *testing.T) {
 	if len(posts) != 3 {
 		t.Fatalf("posts = %d, want 3", len(posts))
 	}
-	// The inversion: evt_second's success precedes evt_first's.
-	if posts[0].Key != "evt_first" || posts[1].Key != "evt_second" || posts[2].Key != "evt_first" {
-		order := []string{posts[0].ID, posts[1].ID, posts[2].ID}
-		t.Fatalf("delivery order = %v, want [evt_first evt_second evt_first]", order)
+	// The inversion, robust to the pool (#13): one batch's POSTs run
+	// concurrently, so evt_first's first attempt and evt_second may
+	// arrive in either order. What must hold — the out-of-order shape
+	// receivers reconcile by cursor/eventId — is that evt_first's
+	// RETRY is the last arrival, after evt_second.
+	if posts[0].Key == posts[1].Key || posts[2].Key != "evt_first" {
+		order := []string{posts[0].Key, posts[1].Key, posts[2].Key}
+		t.Fatalf("delivery order = %v, want evt_first's retry last, after evt_second", order)
 	}
 	// #9 in miniature: evt_second was delivered and acknowledged while
 	// evt_first still owed its retry — so every body this sequence
@@ -745,6 +765,14 @@ func TestWebhookBodyCursorIsTheWatermark(t *testing.T) {
 	if seq := cursorOf("evt_n1"); seq != 0 {
 		t.Fatalf("N+1's cursor = seq %d, want 0 — the watermark behind N, not N+1's own position", seq)
 	}
+	// The pool posts one batch concurrently (#13): N's failed first
+	// attempt can arrive after N+1's success — wait for it before
+	// reading its cursor. The count is a floor, not equality: N fails
+	// once and retries, so both attempts can land before the first
+	// poll reads the map.
+	waitFor(t, 5*time.Second, "N's failed first attempt recorded", func() bool {
+		return recv.attemptsFor("evt_n") >= 1
+	})
 	if seq := cursorOf("evt_n"); seq != 0 {
 		t.Fatalf("N's cursor = seq %d, want 0 — its own attempt never settles itself", seq)
 	}
@@ -1200,4 +1228,76 @@ func TestWebhookSweepRemovesConsumerWithRow(t *testing.T) {
 	if queue.Exists(sub.StreamID, sub.ID) {
 		t.Fatal("sweep removed the row but left its consumer behind")
 	}
+}
+
+// TestSlowCallbackDoesNotStallOthers is issue #13's shared-sender case:
+// one callback that accepts TCP and never answers holds ONE pool
+// worker, while every other subscription keeps delivering. A serial
+// engine cannot pass — the stalled attempt parks the only goroutine
+// for deliveryTimeout, and the fast subscription waits behind it.
+func TestSlowCallbackDoesNotStallOthers(t *testing.T) {
+	ctx := context.Background()
+	ts, st, log, _, _ := newWebhookStack(t, true)
+
+	// One receiver, two paths: /slow holds the response open (the
+	// callback that accepted TCP and did not answer), /fast responds
+	// immediately. Verification echoes on both.
+	release := make(chan struct{})
+	stallArrived := make(chan struct{}, 1)
+	fastDone := make(chan struct{}, 1)
+	recv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		var probe struct {
+			Type      string `json:"type"`
+			Challenge string `json:"challenge"`
+		}
+		_ = json.Unmarshal(body, &probe)
+		if probe.Type == "verification" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(probe.Challenge))
+			return
+		}
+		switch r.URL.Path {
+		case "/slow":
+			select {
+			case stallArrived <- struct{}{}:
+			default:
+			}
+			<-release
+		case "/fast":
+			select {
+			case fastDone <- struct{}{}:
+			default:
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(recv.Close)
+	// Registered after recv.Close so LIFO runs it FIRST: release the
+	// stalled request before httptest.Server.Close waits on it —
+	// Close drains in-flight requests, and the handler parks on
+	// release until then.
+	t.Cleanup(func() { close(release) })
+
+	secretString := testWhsec(t)
+	_, slowStream, token := streamWithSource(t, st, "github")
+	_, fastStream, token2 := streamWithSource(t, st, "github")
+	cs := subscribeClient(ctx, t, ts.URL, token)
+	cs2 := subscribeClient(ctx, t, ts.URL, token2)
+	mustSubscribe(ctx, t, cs, "github.webhook", slowStream, recv.URL+"/slow", secretString, nil)
+	mustSubscribe(ctx, t, cs2, "github.webhook", fastStream, recv.URL+"/fast", secretString, nil)
+
+	appendEnvelope(t, log, slowStream, "evt_slow", time.Now())
+	waitFor(t, 5*time.Second, "the stalled callback holding a POST open", func() bool {
+		return len(stallArrived) > 0
+	})
+
+	// The fast subscription must deliver WHILE the slow POST is still
+	// open. The 2s deadline is the pool's proof: far under the stall
+	// the serial engine would impose, far over anything CI latency
+	// adds to a pool dispatch.
+	appendEnvelope(t, log, fastStream, "evt_fast", time.Now())
+	waitFor(t, 2*time.Second, "the fast delivery while the stalled callback holds a worker", func() bool {
+		return len(fastDone) > 0
+	})
 }

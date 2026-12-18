@@ -23,6 +23,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -42,6 +43,20 @@ const (
 	engineTick      = 500 * time.Millisecond
 	engineBatch     = 16
 	deliveryTimeout = 15 * time.Second
+
+	// deliveryWorkers bounds concurrent callback POSTs (issue #13):
+	// event attempts and envelope notices run on a fixed pool, so one
+	// callback that accepts TCP and never answers holds one worker for
+	// at most deliveryTimeout while every other subscription keeps
+	// delivering — the shared sender is never hostage to one
+	// receiver. The pass goroutine stays the only fetcher: it
+	// classifies, dispatches, and never POSTs. A full pool parks the
+	// pass until a worker frees — bounded by one timeout window, the
+	// accepted head-of-line trade for a fixed goroutine count.
+	// Hard-coded per ROADMAP §9; pairs with engineBatch, and the
+	// broker's per-consumer MaxAckPending bounds what one
+	// subscription can feed in.
+	deliveryWorkers = 8
 
 	// pendingSweepAge bounds how long a pending row can outlive its
 	// handshake: the handshake itself takes seconds, so anything older
@@ -135,6 +150,31 @@ type webhookEngine struct {
 	// one is not (the spec prices at-least-once, receivers own their
 	// cursors).
 	lastSeq map[string]int64
+
+	// jobs feeds the POST pool (issue #13). Unbuffered by design: the
+	// in-flight callback count is deliveryWorkers, exactly.
+	jobs chan deliveryJob
+
+	// poolOn marks the worker pool as live — set in run() after the
+	// workers exist, before the first pass. A deliver() outside a
+	// running engine (the synchronous direct calls tests make without
+	// StartDeliveryEngine) POSTs inline instead, the engine's original
+	// serial semantics; production passes never see it false.
+	poolOn atomic.Bool
+}
+
+// deliveryJob is one POST a pool worker owns: either an event attempt
+// (due non-nil) with its marshaled body and optional pre-event gap
+// notice, or a standalone envelope (env non-nil). The pass goroutine
+// never POSTs — it fetches, classifies, and dispatches.
+type deliveryJob struct {
+	sub     store.WebhookSubscription
+	secrets [][]byte
+	due     delivery.Due
+	body    []byte
+	notice  *gapEnvelope // sent before the attempt — the jump-notice ordering, preserved inside the worker
+	env     any          // standalone envelope POST (terminated); due is nil
+	envTyp  string
 }
 
 // deliveryQueue is the seam type the engine consumes; it is
@@ -161,6 +201,10 @@ func (s *Server) StartDeliveryEngine(ctx context.Context) {
 }
 
 func (e *webhookEngine) run(ctx context.Context) {
+	for i := 0; i < deliveryWorkers; i++ {
+		go e.work(ctx)
+	}
+	e.poolOn.Store(true)
 	e.pass(ctx) // deliver any pre-existing backlog immediately
 	ticker := time.NewTicker(e.tick)
 	defer ticker.Stop()
@@ -171,6 +215,51 @@ func (e *webhookEngine) run(ctx context.Context) {
 		case <-ticker.C:
 			e.pass(ctx)
 		}
+	}
+}
+
+// work runs one pool goroutine: POST jobs until the engine stops. A
+// worker interrupted mid-POST leaves its due neither acked nor naked —
+// the same AckWait redelivery the pass's crash window always had.
+func (e *webhookEngine) work(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case job := <-e.jobs:
+			e.runJob(ctx, job)
+		}
+	}
+}
+
+// runJob owns one POST. The pre-event gap notice goes first inside the
+// same worker — the ordering the inline engine guaranteed, preserved
+// without a synchronous POST on the pass goroutine (issue #13).
+func (e *webhookEngine) runJob(ctx context.Context, job deliveryJob) {
+	if job.env != nil {
+		e.postEnvelope(ctx, job.sub, job.secrets, job.envTyp, job.env)
+		return
+	}
+	if job.notice != nil {
+		e.postEnvelope(ctx, job.sub, job.secrets, "gap", job.notice)
+	}
+	e.attempt(ctx, job.sub, job.secrets, job.due, job.body)
+}
+
+// dispatch hands one POST to the pool. A full pool parks the caller
+// until a worker frees — bounded by deliveryTimeout (issue #13): the
+// alternative, unbounded POST concurrency, is the cross-tenant stall
+// the pool exists to remove. With no pool running — a test driving
+// deliver() directly, engine never started — the job runs inline,
+// the serial semantics that caller is pinning.
+func (e *webhookEngine) dispatch(ctx context.Context, job deliveryJob) {
+	if !e.poolOn.Load() {
+		e.runJob(ctx, job)
+		return
+	}
+	select {
+	case e.jobs <- job:
+	case <-ctx.Done():
 	}
 }
 
@@ -232,20 +321,27 @@ func (e *webhookEngine) pass(ctx context.Context) {
 
 // deliver runs one batch for one subscription.
 func (e *webhookEngine) deliver(ctx context.Context, sub store.WebhookSubscription) {
+	dues, err := e.queue.Fetch(ctx, sub.StreamID, sub.ID, engineBatch)
+	if err != nil {
+		return
+	}
+
 	// The ack floor, read once per pass (#9): every body this batch
 	// carries it as its cursor — the watermark, never the event's own
-	// position. Staleness within the batch is strictly safe: acks
-	// issued mid-batch are not reflected, so a stamped cursor can only
-	// lag the true floor, never run ahead — a receiver resuming from
-	// it replays at worst already-acked events, the at-least-once price
-	// receivers already pay and dedupe by eventId. Per-due re-reads
-	// were considered and rejected: a broker round trip per delivery
-	// buys no safety the floor's semantics do not already give. On a
-	// transient queue failure, skip the subscription this tick — no
-	// sound basis for the body cursor, and (as before) none for gap
-	// detection: guessing a position would emit a false gap whose
-	// cursor tells a trusting receiver to skip positions it may not
-	// have.
+	// position. Read AFTER the fetch, deliberately (issue #13): the
+	// pool's workers ack asynchronously, so a floor read before the
+	// fetch could lag every ack that lands while the fetch window is
+	// open — a due fetched into that window would carry a floor a
+	// full window stale. Read after it, the floor still lags —
+	// mid-batch acks are not reflected — which is strictly safe
+	// either way: a stamped cursor can only lag the true floor, never
+	// run ahead; a receiver resuming from it replays at worst
+	// already-acked events, the at-least-once price receivers already
+	// pay and dedupe by eventId. On a transient queue failure, skip
+	// the subscription this tick — no sound basis for the body
+	// cursor, and none for gap detection: guessing a position would
+	// emit a false gap whose cursor tells a trusting receiver to skip
+	// positions it may not have.
 	floor, err := e.queue.Watermark(ctx, sub.StreamID, sub.ID)
 	if err != nil {
 		return
@@ -255,13 +351,11 @@ func (e *webhookEngine) deliver(ctx context.Context, sub store.WebhookSubscripti
 	// delivery's row is one tick of garbage even if nothing further
 	// ever arrives, and a pending or mid-attempt message always sits
 	// above the floor, so the sweep cannot take a live identity
-	// (issue #14). The idle-pass cost is the Info read above, one
-	// broker round trip the pass's Fetch wait already dominates.
-	// Best-effort: a transient store error retries on the next pass.
+	// (issue #14). Best-effort: a transient store error retries on
+	// the next pass.
 	_ = e.s.opts.Store.DeleteWebhookMsgIDsAtOrBelow(ctx, sub.ID, floor)
 
-	dues, err := e.queue.Fetch(ctx, sub.StreamID, sub.ID, engineBatch)
-	if err != nil || len(dues) == 0 {
+	if len(dues) == 0 {
 		return
 	}
 
@@ -298,14 +392,18 @@ func (e *webhookEngine) deliver(ctx context.Context, sub store.WebhookSubscripti
 			return
 		}
 		// A forward jump means positions in between will never arrive
-		// (eviction or abandonment). One advisory envelope before the
-		// event, best-effort: its failure changes nothing about the
-		// event's own attempt.
+		// (eviction or abandonment). One advisory notice rides the
+		// first due's job, sent by its worker BEFORE the event — the
+		// notice-before-event ordering the inline engine guaranteed,
+		// preserved without a synchronous POST on the pass goroutine
+		// (issue #13); best-effort either way, its failure changes
+		// nothing about the event's own attempt.
+		var notice *gapEnvelope
 		if due.Seq() > seen+1 {
-			e.postEnvelope(ctx, sub, secrets, "gap", &gapEnvelope{
+			notice = &gapEnvelope{
 				Type:   "gap",
 				Cursor: encodePollCursor(sub.StreamID, due.Seq()-1),
-			})
+			}
 		}
 		if due.Seq() > seen {
 			seen = due.Seq()
@@ -321,7 +419,7 @@ func (e *webhookEngine) deliver(ctx context.Context, sub store.WebhookSubscripti
 			continue
 		}
 
-		e.attempt(ctx, sub, secrets, due, body)
+		e.dispatch(ctx, deliveryJob{sub: sub, secrets: secrets, due: due, body: body, notice: notice})
 	}
 	e.lastSeq[sub.ID] = seen
 }
@@ -482,21 +580,41 @@ func (e *webhookEngine) stillGranted(ctx context.Context, id string) (bool, erro
 	return true, nil
 }
 
-// terminate revokes a subscription: one best-effort signed terminated
-// envelope, then teardown. The receiver is told access is gone even
-// though it cannot resubscribe through this grant again.
+// terminate revokes a subscription: teardown, then one best-effort
+// signed terminated envelope on the pool (issue #13). The order is
+// deliberate — revoke cleanup is never delayed behind a POST, and the
+// goodbye must never park the pass on a full pool: it rides a
+// non-blocking dispatch and is dropped if all workers are busy, the
+// same best-effort it always was. The receiver sees it after the row
+// may already be gone — the window the inline engine's teardown raced
+// identically.
 func (e *webhookEngine) terminate(ctx context.Context, sub store.WebhookSubscription) {
-	if secrets := e.signingSecrets(sub); len(secrets) > 0 {
-		e.postEnvelope(ctx, sub, secrets, "terminated", &terminatedEnvelope{
+	secrets := e.signingSecrets(sub)
+	e.teardown(ctx, sub)
+	if len(secrets) > 0 {
+		job := deliveryJob{sub: sub, secrets: secrets, envTyp: "terminated", env: &terminatedEnvelope{
 			Type: "terminated",
 			Error: jsonrpc.Error{
 				Code:    codeForbidden,
 				Message: "Forbidden",
 				Data:    rawJSON(map[string]string{"reason": "access revoked"}),
 			},
-		})
+		}}
+		if !e.poolOn.Load() {
+			// No pool running: the inline semantics a direct test
+			// call expects.
+			e.runJob(ctx, job)
+			e.s.opts.Logger.Info("webhook subscription terminated", "subscription_id", sub.ID, "stream_id", sub.StreamID)
+			return
+		}
+		select {
+		case e.jobs <- job:
+		case <-ctx.Done():
+		default:
+			// Pool full: the goodbye is best-effort, revoke cleanup
+			// is not.
+		}
 	}
-	e.teardown(ctx, sub)
 	e.s.opts.Logger.Info("webhook subscription terminated", "subscription_id", sub.ID, "stream_id", sub.StreamID)
 }
 

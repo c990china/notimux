@@ -892,3 +892,30 @@ func TestWebhookMsgIDLifecycle(t *testing.T) {
 		t.Fatalf("id rows survived the subscription row: %v", err)
 	}
 }
+
+// TestCountWebhookSubscriptionsCountsPending pins what the per-account
+// cap counts (issue #13 review): every row the account holds, pending
+// included — an in-flight first subscribe is about to cost a consumer,
+// which is the guard's whole concern, and filtering pending let caller
+// concurrency overshoot inside one handshake window.
+func TestCountWebhookSubscriptionsCountsPending(t *testing.T) {
+	ctx := context.Background()
+	st := testStore(t)
+	acct, err := st.CreateAccount(ctx, "cap-owner")
+	if err != nil {
+		t.Fatalf("account: %v", err)
+	}
+	now := time.Now()
+	active := newWebhookRow(acct.ID, "sub_cap_active", WebhookSubActive, now, now)
+	if err := st.UpsertWebhookSubscription(ctx, &active, time.Hour); err != nil {
+		t.Fatalf("upsert active: %v", err)
+	}
+	pending := newWebhookRow(acct.ID, "sub_cap_pending", WebhookSubPending, now, now)
+	if err := st.UpsertWebhookSubscription(ctx, &pending, time.Hour); err != nil {
+		t.Fatalf("upsert pending: %v", err)
+	}
+	n, err := st.CountWebhookSubscriptionsByOwner(ctx, acct.ID)
+	if err != nil || n != 2 {
+		t.Fatalf("count = %d, %v; want 2 — a pending row is a consumer about to exist", n, err)
+	}
+}

@@ -205,6 +205,25 @@ func (s *Store) ListWebhookSubscriptionsByOwner(ctx context.Context, owner strin
 		WHERE owner_account = ? ORDER BY created_at, id`, owner)
 }
 
+// CountWebhookSubscriptionsByOwner counts every row the account
+// holds, pending included (issue #13 review): a pending row is an
+// in-flight first subscribe about to cost a consumer — exactly what
+// the cap exists to bound — and filtering pending let caller
+// concurrency overshoot the cap inside one handshake window. A
+// crashed pending row counts until the sweeper reclaims it
+// (pendingSweepAge) — the fair price of a runaway guard, not
+// accounting.
+func (s *Store) CountWebhookSubscriptionsByOwner(ctx context.Context, owner string) (int64, error) {
+	var n int64
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM webhook_subscriptions WHERE owner_account = ?`,
+		owner,
+	).Scan(&n); err != nil {
+		return 0, fmt.Errorf("store: count webhook subscriptions: %w", err)
+	}
+	return n, nil
+}
+
 // ListStalePendingWebhookSubscriptions returns pending rows not
 // refreshed since cutoff — crash leftovers from interrupted verification
 // handshakes. The filter is `updated_at`, deliberately: the idempotent

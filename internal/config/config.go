@@ -74,6 +74,14 @@ type Config struct {
 	// Default 64.
 	MaxPushStreams int64
 
+	// MaxWebhookSubscriptions caps webhook subscriptions per account
+	// (issue #13): each active row is a JetStream consumer, so an
+	// uncapped registry is a runaway resource on a shared instance.
+	// A runaway guard, not accounting — refreshes of existing keys are
+	// never refused, only first subscribes. Default 64; zero means
+	// unlimited.
+	MaxWebhookSubscriptions int64
+
 	// ConformanceControls registers the events_conformance_* fixture
 	// tools the official SEP-3415 suite probes for. Never enable in
 	// production.
@@ -136,6 +144,13 @@ func FromEnv() (Config, error) {
 	if maxPushStreams < 3 {
 		return Config{}, fmt.Errorf("config: NOTIMUX_MAX_PUSH_STREAMS must be at least 3 (the spec requires three concurrent streams on one type to stay open)")
 	}
+	maxSubscriptions, err := envInt64("MAX_SUBSCRIPTIONS", 64)
+	if err != nil {
+		return Config{}, err
+	}
+	if maxSubscriptions < 0 {
+		return Config{}, fmt.Errorf("config: NOTIMUX_MAX_SUBSCRIPTIONS must not be negative (0 means unlimited)")
+	}
 	conformanceControls, err := envBool("CONFORMANCE_CONTROLS", false)
 	if err != nil {
 		return Config{}, err
@@ -167,6 +182,7 @@ func FromEnv() (Config, error) {
 		SecretKeyFile:           env("SECRET_KEY_FILE", env("DB", "notimux.db")+".key"),
 		FeedsEnabled:            feedsEnabled,
 		MaxPushStreams:          maxPushStreams,
+		MaxWebhookSubscriptions: maxSubscriptions,
 		ConformanceControls:     conformanceControls,
 		MaxAccounts:             maxAccounts,
 		TrustedProxiesRaw:       trustedRaw,

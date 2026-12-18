@@ -1350,3 +1350,126 @@ func TestSubscribeCursorBeyondTail(t *testing.T) {
 		return recv.attemptsFor("evt_new_life") == 1
 	})
 }
+
+// TestWebhookSubscriptionCap pins the per-account ceiling (issue #13):
+// a first subscribe over the cap answers ResourceExhausted naming the
+// limit, a refresh of an existing key is never refused, the refusal
+// happens before any handshake or store write, and another account's
+// budget is its own.
+func TestWebhookSubscriptionCap(t *testing.T) {
+	ctx := context.Background()
+	ts, st, _, _, _ := newWebhookStackWithKey(t, true, nil, func(o *Options) {
+		o.MaxWebhookSubscriptions = 3
+	})
+
+	recv := newDeliveryReceiver()
+	rs := httptest.NewTLSServer(recv)
+	t.Cleanup(rs.Close)
+
+	secretString := testWhsec(t)
+	acct, streamID, token := streamWithSource(t, st, "github")
+	cs := subscribeClient(ctx, t, ts.URL, token)
+
+	// Three distinct keys (distinct callback paths) fill the budget.
+	resOne := mustSubscribe(ctx, t, cs, "github.webhook", streamID, rs.URL+"/one", secretString, nil)
+	mustSubscribe(ctx, t, cs, "github.webhook", streamID, rs.URL+"/two", secretString, nil)
+	mustSubscribe(ctx, t, cs, "github.webhook", streamID, rs.URL+"/three", secretString, nil)
+
+	// The fourth distinct key is refused: -32025, the limit named in
+	// data with the ceiling.
+	_, err := subWithOpts(ctx, t, cs, "github.webhook", streamID, rs.URL+"/four", secretString, nil)
+	var wire *jsonrpc.Error
+	if !errors.As(err, &wire) || wire.Code != -32025 || wire.Message != "ResourceExhausted" {
+		t.Fatalf("over-cap subscribe err = %v, want -32025 ResourceExhausted", err)
+	}
+	if !strings.Contains(string(wire.Data), `"limit":"subscriptions"`) || !strings.Contains(string(wire.Data), `"max":3`) {
+		t.Fatalf("refusal data = %s, want the subscriptions limit named with its ceiling", wire.Data)
+	}
+	// The refusal left no row: the cap check precedes the upsert and
+	// the handshake — nothing to clean up, no receiver contact.
+	if _, kerr := st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL+"/four", "github.webhook", string(pollArgs(streamID))); !errors.Is(kerr, store.ErrNotFound) {
+		t.Fatalf("refused subscribe left a row: %v", kerr)
+	}
+
+	// A refresh of an existing key sails over the cap — an instance
+	// over the ceiling keeps working; only new keys are turned away.
+	again := mustSubscribe(ctx, t, cs, "github.webhook", streamID, rs.URL+"/one", secretString, nil)
+	if again.ID != resOne.ID {
+		t.Fatalf("refresh minted a new id: %q vs %q", again.ID, resOne.ID)
+	}
+
+	// Another account's budget is its own — the cap is per account,
+	// never a shared-instance total.
+	_, streamID2, token2 := streamWithSource(t, st, "github")
+	cs2 := subscribeClient(ctx, t, ts.URL, token2)
+	mustSubscribe(ctx, t, cs2, "github.webhook", streamID2, rs.URL+"/four", secretString, nil)
+
+	// The review's exploit window, pinned closed: a pending row — an
+	// in-flight first subscribe — counts against the cap. Seed one
+	// directly (the sweeper tests' row shape; no handshake, no
+	// consumer) and a new first subscribe is refused while it is
+	// still in flight, instead of sailing past with three active rows
+	// and an unbounded handshake window.
+	now := time.Now()
+	seeded := store.WebhookSubscription{
+		ID:           "sub_cap_seeded",
+		OwnerAccount: acct.ID,
+		StreamID:     streamID,
+		URL:          rs.URL + "/inflight",
+		EventName:    "github.webhook",
+		Arguments:    string(pollArgs(streamID)),
+		Secret:       secretString,
+		Status:       store.WebhookSubPending,
+		ExpiresAt:    now.Add(time.Hour),
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	if err := st.UpsertWebhookSubscription(ctx, &seeded, time.Hour); err != nil {
+		t.Fatalf("upsert seeded pending row: %v", err)
+	}
+	_, err = subWithOpts(ctx, t, cs, "github.webhook", streamID, rs.URL+"/five", secretString, nil)
+	var pend *jsonrpc.Error
+	if !errors.As(err, &pend) || pend.Code != -32025 {
+		t.Fatalf("first subscribe with a pending row in flight = %v, want -32025 — the pending row counts", err)
+	}
+}
+
+// TestVerifyHostsPacing pins the per-host verification bucket (issue
+// #13): the burst takes without waiting, the next token waits one
+// refill, hosts pace independently, and a cancelled context ends the
+// wait instead of hanging. Uses a 20ms refill so nothing sleeps on
+// wall-clock seconds.
+func TestVerifyHostsPacing(t *testing.T) {
+	ctx := context.Background()
+	v := newVerifyHosts(2, 20*time.Millisecond)
+
+	// The burst takes without waiting.
+	for i := 0; i < 2; i++ {
+		if _, ok := v.reserve("h"); !ok {
+			t.Fatalf("burst take %d waited", i)
+		}
+	}
+	// The bucket is dry: the next token waits one refill.
+	if _, ok := v.reserve("h"); ok {
+		t.Fatal("dry bucket handed out a token")
+	}
+	// Another host paces independently — its burst is untouched.
+	if _, ok := v.reserve("other"); !ok {
+		t.Fatal("per-host isolation broken: another host waited for h's refill")
+	}
+	// The paced take waits ≈ one refill interval before serving. The
+	// lower bound only: CI can be slower, never faster than the token.
+	start := time.Now()
+	if err := v.take(ctx, "h"); err != nil {
+		t.Fatalf("paced take: %v", err)
+	}
+	if d := time.Since(start); d < 15*time.Millisecond {
+		t.Fatalf("paced take returned after %v, want at least one 20ms refill", d)
+	}
+	// A cancelled context ends the wait.
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := v.take(cctx, "h"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled take = %v, want context.Canceled", err)
+	}
+}

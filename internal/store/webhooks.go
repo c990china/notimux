@@ -15,7 +15,12 @@ import (
 // whsec_ secrets are sealed at rest exactly like ingestion configs
 // (ROADMAP.md §8): signing needs the bytes, so encryption, never
 // hashing. Delivery position lives in the broker, never here — one
-// owner per fact.
+// owner per fact. Transport identity is the one delivery-adjacent
+// fact kept here (migration 0008, issue #14): the per-(subscription,
+// position) webhook-id, reused across a message's retries and
+// restarts, and reclaimed once the broker's ack floor passes the
+// position — never load-bearing past the floor, never a second
+// opinion on it.
 
 // Subscription lifecycle states. Verification runs inside the
 // events/subscribe call: only a FIRST subscribe is pending, and only
@@ -347,6 +352,59 @@ func (s *Store) WebhookVerifiedWithin(ctx context.Context, owner, url string, ma
 		return false, fmt.Errorf("store: webhook verification cache: %w", err)
 	}
 	return time.Since(at) <= maxAge, nil
+}
+
+// WebhookMsgID returns the persisted webhook-id for a subscription's
+// message (issue #14), ErrNotFound when none is minted yet.
+func (s *Store) WebhookMsgID(ctx context.Context, subID string, seq int64) (string, error) {
+	var id string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT msg_id FROM webhook_msg_ids WHERE subscription_id = ? AND seq = ?`,
+		subID, seq,
+	).Scan(&id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", ErrNotFound
+		}
+		return "", fmt.Errorf("store: webhook msg id: %w", err)
+	}
+	return id, nil
+}
+
+// EnsureWebhookMsgID persists minted as the message's webhook-id and
+// returns the stored one. A concurrent first attempt for the same
+// (subscription, position) — two workers handed one redelivered
+// message — mints two ids; ON CONFLICT DO NOTHING keeps the first and
+// the loser reads it back, so every attempt of one message signs under
+// one identity (SEP-3415, issue #14).
+func (s *Store) EnsureWebhookMsgID(ctx context.Context, subID string, seq int64, minted string) (string, error) {
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO webhook_msg_ids (subscription_id, seq, msg_id)
+		VALUES (?, ?, ?)
+		ON CONFLICT (subscription_id, seq) DO NOTHING`,
+		subID, seq, minted,
+	)
+	if err != nil {
+		return "", fmt.Errorf("store: ensure webhook msg id: %w", err)
+	}
+	if n, rerr := res.RowsAffected(); rerr == nil && n == 1 {
+		return minted, nil
+	}
+	return s.WebhookMsgID(ctx, subID, seq)
+}
+
+// DeleteWebhookMsgIDsAtOrBelow reclaims message ids the subscription's
+// ack floor has passed: resolved deliveries and crash-orphaned rows.
+// A pending or mid-attempt message always sits above the floor, so the
+// sweep can never take a live identity (issue #14).
+func (s *Store) DeleteWebhookMsgIDsAtOrBelow(ctx context.Context, subID string, floor int64) error {
+	if _, err := s.db.ExecContext(ctx,
+		`DELETE FROM webhook_msg_ids WHERE subscription_id = ? AND seq <= ?`,
+		subID, floor,
+	); err != nil {
+		return fmt.Errorf("store: delete webhook msg ids: %w", err)
+	}
+	return nil
 }
 
 const webhookCols = `

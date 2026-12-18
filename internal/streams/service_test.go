@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -164,6 +166,45 @@ func TestStreamCap(t *testing.T) {
 	_, err := svc.Create(ctx, owner, "overflow", "generic")
 	if !errors.Is(err, ErrLimit) {
 		t.Fatalf("create beyond cap: want ErrLimit, got %v", err)
+	}
+}
+
+// TestStreamCapConcurrent races creates the way the pre-count alone
+// cannot: everyone passes a stale count together, and the store-side
+// insert must still hold the cap (the racers stay under the mutation
+// burst).
+func TestStreamCapConcurrent(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _ := testService(t, 2)
+	owner := account(t, st, "racer")
+
+	const racers = 8
+	start := make(chan struct{})
+	results := make([]error, racers)
+	var wg sync.WaitGroup
+	for i := 0; i < racers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			_, err := svc.Create(ctx, owner, fmt.Sprintf("racer-%d", i), "generic")
+			results[i] = err
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, err := range results {
+		if err != nil && !errors.Is(err, ErrLimit) {
+			t.Fatalf("racer %d: %v", i, err)
+		}
+	}
+	n, err := st.CountStreamsByOwner(ctx, owner.ID)
+	if err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("concurrent creates: count = %d, want cap 2", n)
 	}
 }
 

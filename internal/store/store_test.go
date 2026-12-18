@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -143,6 +145,144 @@ func TestTokenUsageTouchThrottled(t *testing.T) {
 	}
 	if !toks[0].LastUsedAt.Equal(*first) {
 		t.Fatalf("throttled touch rewrote last_used_at: %v != %v", *toks[0].LastUsedAt, *first)
+	}
+}
+
+func TestCreateAccountIfBelow(t *testing.T) {
+	ctx := context.Background()
+	st := testStore(t)
+
+	// Two accounts fit under a ceiling of two.
+	for i := 0; i < 2; i++ {
+		acct, err := st.CreateAccountIfBelow(ctx, fmt.Sprintf("a%d", i), 2)
+		if err != nil {
+			t.Fatalf("create %d: %v", i, err)
+		}
+		if acct.ID == "" || acct.Name != fmt.Sprintf("a%d", i) {
+			t.Fatalf("create %d: bad account %+v", i, acct)
+		}
+	}
+	// The third is refused, and the count stays at the ceiling.
+	if _, err := st.CreateAccountIfBelow(ctx, "third", 2); !errors.Is(err, ErrAccountLimit) {
+		t.Fatalf("create beyond ceiling: want ErrAccountLimit, got %v", err)
+	}
+	n, err := st.CountAccounts(ctx)
+	if err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("count = %d, want 2", n)
+	}
+
+	// The unconditional insert is untouched: conformance fixtures keep
+	// creating accounts directly until #23 closes that escape.
+	if _, err := st.CreateAccount(ctx, "fixture"); err != nil {
+		t.Fatalf("unconditional create: %v", err)
+	}
+}
+
+// TestCreateAccountIfBelowConcurrent races registrations the way the
+// pre-check alone cannot: every goroutine passes a stale count together,
+// and the conditional insert must still stop the table at the ceiling.
+func TestCreateAccountIfBelowConcurrent(t *testing.T) {
+	ctx := context.Background()
+	st := testStore(t)
+	const max, racers = 3, 16
+
+	start := make(chan struct{})
+	results := make([]error, racers)
+	var wg sync.WaitGroup
+	for i := 0; i < racers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			_, err := st.CreateAccountIfBelow(ctx, fmt.Sprintf("racer-%d", i), max)
+			results[i] = err
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, err := range results {
+		if err != nil && !errors.Is(err, ErrAccountLimit) {
+			t.Fatalf("racer %d: %v", i, err)
+		}
+	}
+	n, err := st.CountAccounts(ctx)
+	if err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if n != max {
+		t.Fatalf("concurrent creates: count = %d, want ceiling %d", n, max)
+	}
+}
+
+func TestCreateStreamIfBelow(t *testing.T) {
+	ctx := context.Background()
+	st := testStore(t)
+	owner, err := st.CreateAccount(ctx, "cap-owner")
+	if err != nil {
+		t.Fatalf("create account: %v", err)
+	}
+
+	for i := 0; i < 2; i++ {
+		if _, err := st.CreateStreamIfBelow(ctx, owner.ID, "s", "generic", 2); err != nil {
+			t.Fatalf("create %d: %v", i, err)
+		}
+	}
+	if _, err := st.CreateStreamIfBelow(ctx, owner.ID, "overflow", "generic", 2); !errors.Is(err, ErrStreamLimit) {
+		t.Fatalf("create beyond cap: want ErrStreamLimit, got %v", err)
+	}
+	n, err := st.CountStreamsByOwner(ctx, owner.ID)
+	if err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("count = %d, want 2", n)
+	}
+
+	// Another owner's cap is independent.
+	other, _ := st.CreateAccount(ctx, "other")
+	if _, err := st.CreateStreamIfBelow(ctx, other.ID, "theirs", "generic", 2); err != nil {
+		t.Fatalf("other owner create: %v", err)
+	}
+}
+
+// TestCreateStreamIfBelowConcurrent is the stream-side twin of the
+// account-ceiling race: the insert, not the pre-count, holds the cap.
+func TestCreateStreamIfBelowConcurrent(t *testing.T) {
+	ctx := context.Background()
+	st := testStore(t)
+	owner, _ := st.CreateAccount(ctx, "racer-owner")
+	const max, racers = 2, 12
+
+	start := make(chan struct{})
+	results := make([]error, racers)
+	var wg sync.WaitGroup
+	for i := 0; i < racers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			_, err := st.CreateStreamIfBelow(ctx, owner.ID, "racer", "generic", max)
+			results[i] = err
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, err := range results {
+		if err != nil && !errors.Is(err, ErrStreamLimit) {
+			t.Fatalf("racer %d: %v", i, err)
+		}
+	}
+	n, err := st.CountStreamsByOwner(ctx, owner.ID)
+	if err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if n != max {
+		t.Fatalf("concurrent creates: count = %d, want cap %d", n, max)
 	}
 }
 

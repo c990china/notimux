@@ -12,6 +12,10 @@ import (
 	"github.com/typograph/notimux/internal/core"
 )
 
+// ErrStreamLimit reports that the per-account stream cap
+// (NOTIMUX_MAX_STREAMS) refused the insert.
+var ErrStreamLimit = errors.New("store: stream limit reached")
+
 // CreateStream inserts a stream row owned by owner.
 func (s *Store) CreateStream(ctx context.Context, owner, name, source string) (core.Stream, error) {
 	id, err := auth.NewID("strm")
@@ -25,6 +29,39 @@ func (s *Store) CreateStream(ctx context.Context, owner, name, source string) (c
 		id, owner, name, source, formatTime(now),
 	); err != nil {
 		return core.Stream{}, fmt.Errorf("store: create stream: %w", err)
+	}
+	return core.Stream{
+		ID:           id,
+		OwnerAccount: owner,
+		Name:         name,
+		Source:       source,
+		MetaPolicy:   "standard",
+		CreatedAt:    now,
+	}, nil
+}
+
+// CreateStreamIfBelow inserts a stream row owned by owner only while the
+// owner stays under max streams, deciding in the same statement — the
+// store-side twin of the account ceiling. Two creates that pass an
+// earlier count together cannot overshoot the cap: one inserts, the
+// other gets ErrStreamLimit. Callers gate on max > 0 first.
+func (s *Store) CreateStreamIfBelow(ctx context.Context, owner, name, source string, max int64) (core.Stream, error) {
+	id, err := auth.NewID("strm")
+	if err != nil {
+		return core.Stream{}, err
+	}
+	now := time.Now().UTC()
+	n, err := s.execConditional(ctx,
+		`INSERT INTO streams (id, owner_account, name, source, meta_policy, created_at)
+		 SELECT ?, ?, ?, ?, 'standard', ?
+		 WHERE (SELECT COUNT(*) FROM streams WHERE owner_account = ?) < ?`,
+		id, owner, name, source, formatTime(now), owner, max,
+	)
+	if err != nil {
+		return core.Stream{}, err
+	}
+	if n == 0 {
+		return core.Stream{}, ErrStreamLimit
 	}
 	return core.Stream{
 		ID:           id,

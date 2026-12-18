@@ -84,6 +84,36 @@ func OpenSQLite(ctx context.Context, path string, opts ...Option) (*Store, error
 // Close closes the underlying database.
 func (s *Store) Close() error { return s.db.Close() }
 
+// execConditional runs one conditional INSERT ... SELECT on a dedicated
+// connection and reports how many rows it inserted. SQLite takes the
+// write lock before the inner SELECT runs, so the count decides under
+// the lock: concurrent writers serialize, and the loser inserts nothing
+// rather than acting on a stale count. The statement must run in
+// autocommit — wrapping it in a deferred transaction risks
+// SQLITE_BUSY_SNAPSHOT, which no busy timeout clears. The busy timeout
+// is armed per connection because OpenSQLite's pragma reached only one
+// pooled connection; without it a racing writer would surface SQLITE_BUSY
+// instead of the refused insert.
+func (s *Store) execConditional(ctx context.Context, query string, args ...any) (int64, error) {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("store: conditional insert: %w", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `PRAGMA busy_timeout=5000`); err != nil {
+		return 0, fmt.Errorf("store: conditional insert: %w", err)
+	}
+	res, err := conn.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, fmt.Errorf("store: conditional insert: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("store: conditional insert: %w", err)
+	}
+	return n, nil
+}
+
 // Migrate applies pending embedded migrations in order. Re-running is a
 // no-op.
 func (s *Store) Migrate(ctx context.Context) error {

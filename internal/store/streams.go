@@ -121,11 +121,12 @@ func (s *Store) CountStreamsByOwner(ctx context.Context, owner string) (int64, e
 
 // SetIngestConfig stores a stream's adapter-owned config (upsert). The
 // data is opaque to the store (ROADMAP.md §8); with a secret key
-// configured, it is encrypted at rest (ROADMAP.md §8, SECURITY.md).
+// configured, it is encrypted at rest bound to the stream row
+// (ROADMAP.md §8, SECURITY.md, issue #24).
 func (s *Store) SetIngestConfig(ctx context.Context, streamID string, data json.RawMessage) error {
 	stored := string(data)
 	if s.gcm != nil {
-		sealed, err := sealConfig(s.gcm, data)
+		sealed, err := sealConfig(s.gcm, data, []byte(streamID))
 		if err != nil {
 			return fmt.Errorf("store: seal ingest config: %w", err)
 		}
@@ -142,8 +143,10 @@ func (s *Store) SetIngestConfig(ctx context.Context, streamID string, data json.
 }
 
 // GetIngestConfig reads a stream's adapter-owned config, decrypting when
-// a secret key is configured. Rows without the encryption prefix (stored
-// before encryption was enabled) pass through unchanged.
+// a secret key is configured. Rows without a sealed prefix (stored
+// before encryption was enabled) pass through unchanged. A legacy enc1
+// blob (nil AAD) opens the old way and is re-sealed in place, bound to
+// the stream (issue #24).
 func (s *Store) GetIngestConfig(ctx context.Context, streamID string) (json.RawMessage, error) {
 	var data string
 	if err := s.db.QueryRowContext(ctx,
@@ -155,13 +158,36 @@ func (s *Store) GetIngestConfig(ctx context.Context, streamID string) (json.RawM
 		return nil, fmt.Errorf("store: get ingest config: %w", err)
 	}
 	if s.gcm != nil {
-		plaintext, err := openConfig(s.gcm, data)
+		plaintext, legacy, err := openConfig(s.gcm, data, []byte(streamID))
 		if err != nil {
 			return nil, err
+		}
+		if legacy {
+			s.resealIngestConfig(ctx, streamID, data, plaintext)
 		}
 		return json.RawMessage(plaintext), nil
 	}
 	return json.RawMessage(data), nil
+}
+
+// resealIngestConfig migrates a legacy enc1 blob in place, bound to its
+// stream row. The write is a compare-and-swap on the exact old blob: a
+// lost CAS means a concurrent write already replaced it with a fresh
+// enc2 seal, so the migration quietly drops. It never fails the read —
+// a failed write leaves the row legacy and the next read queues it
+// again.
+func (s *Store) resealIngestConfig(ctx context.Context, streamID, oldStored string, plaintext []byte) {
+	sealed, err := sealConfig(s.gcm, plaintext, []byte(streamID))
+	if err != nil {
+		return
+	}
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE ingest_configs SET data = ? WHERE stream_id = ? AND data = ?`,
+		sealed, streamID, oldStored,
+	); err != nil {
+		s.logger.Warn("ingest config re-seal failed (non-fatal; retried on next read)",
+			"stream_id", streamID, "error", err)
+	}
 }
 
 // DeleteStream deletes a stream owned by owner. A stream that does not

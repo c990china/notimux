@@ -23,9 +23,19 @@ import (
 // AES-256-GCM; the key comes from NOTIMUX_SECRET_KEY or a key file, and
 // the SaaS path can later bind the same mechanism to a KMS.
 
-// encPrefix versions the ciphertext format so a future rotation of the
-// scheme stays migratable.
-const encPrefix = "enc1:"
+// The storage prefix versions the ciphertext format so a rotation of
+// the scheme stays migratable. enc1 predates row binding (nil AAD) and
+// is re-sealed to enc2 on read; enc2 binds the blob to its row
+// identity (issue #24), so a copy onto another row does not open.
+const (
+	encPrefix  = "enc1:"
+	enc2Prefix = "enc2:"
+)
+
+// isSealed reports whether stored carries one of the sealed prefixes.
+func isSealed(stored string) bool {
+	return strings.HasPrefix(stored, encPrefix) || strings.HasPrefix(stored, enc2Prefix)
+}
 
 // Option configures OpenSQLite.
 type Option func(*openOptions) error
@@ -179,36 +189,51 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 	return cipher.NewGCM(block)
 }
 
-// sealConfig encrypts plaintext into the versioned storage format.
-func sealConfig(gcm cipher.AEAD, plaintext []byte) (string, error) {
+// sealConfig encrypts plaintext into the versioned storage format,
+// bound to aad — the row identity (stream id or subscription id) that
+// pins the blob to its row (issue #24). The id namespaces are
+// prefix-distinct (strm_…, sub_…), so a blob moved between tables can
+// never open under its new row.
+func sealConfig(gcm cipher.AEAD, plaintext, aad []byte) (string, error) {
 	nonce := make([]byte, gcm.NonceSize())
 	if _, err := rand.Read(nonce); err != nil {
 		return "", err
 	}
-	sealed := gcm.Seal(nil, nonce, plaintext, nil)
-	return encPrefix + base64.StdEncoding.EncodeToString(append(nonce, sealed...)), nil
+	sealed := gcm.Seal(nil, nonce, plaintext, aad)
+	return enc2Prefix + base64.StdEncoding.EncodeToString(append(nonce, sealed...)), nil
 }
 
-// openConfig decrypts the storage format. Rows stored before encryption
-// was enabled (no prefix) pass through unchanged — the tolerant legacy
-// path for existing deployments.
-func openConfig(gcm cipher.AEAD, stored string) ([]byte, error) {
-	if !strings.HasPrefix(stored, encPrefix) {
-		return []byte(stored), nil
+// openConfig decrypts the storage format under aad. Rows stored before
+// encryption was enabled (no prefix) pass through unchanged — the
+// tolerant legacy path for existing deployments. enc1 blobs predate row
+// binding: they open the old nil-AAD way and return legacy=true so the
+// caller re-seals them in place. An enc2 blob that does not open under
+// aad — one copied onto another row — fails, the refusal issue #24
+// asks for, indistinguishable from a wrong key.
+func openConfig(gcm cipher.AEAD, stored string, aad []byte) ([]byte, bool, error) {
+	bind := aad
+	legacy := false
+	prefix := enc2Prefix
+	switch {
+	case strings.HasPrefix(stored, enc2Prefix):
+	case strings.HasPrefix(stored, encPrefix):
+		bind, legacy, prefix = nil, true, encPrefix
+	default:
+		return []byte(stored), false, nil
 	}
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(stored, encPrefix))
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(stored, prefix))
 	if err != nil {
-		return nil, fmt.Errorf("store: decode sealed config: %w", err)
+		return nil, false, fmt.Errorf("store: decode sealed config: %w", err)
 	}
 	ns := gcm.NonceSize()
 	if len(raw) < ns+1 {
-		return nil, errors.New("store: sealed config too short")
+		return nil, false, errors.New("store: sealed config too short")
 	}
-	plaintext, err := gcm.Open(nil, raw[:ns], raw[ns:], nil)
+	plaintext, err := gcm.Open(nil, raw[:ns], raw[ns:], bind)
 	if err != nil {
-		return nil, fmt.Errorf("store: decrypt config: %w", err)
+		return nil, false, fmt.Errorf("store: decrypt config: %w", err)
 	}
-	return plaintext, nil
+	return plaintext, legacy, nil
 }
 
 // secretFingerprint derives the deterministic equality token for a

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -171,6 +172,11 @@ func TestVerifyCallbackSignsTheHandshake(t *testing.T) {
 	}
 	if gotID == "" || gotTS == "" || gotSig == "" {
 		t.Fatalf("handshake missing SW headers: id=%q ts=%q sig=%q", gotID, gotTS, gotSig)
+	}
+	// Issue #14: the handshake's id takes the spec's
+	// msg_<type>_<random> form — the type is verification.
+	if !strings.HasPrefix(gotID, "msg_verification_") {
+		t.Fatalf("handshake webhook-id = %q, want msg_verification_ prefix", gotID)
 	}
 	if gotSubID != "sub_signed" {
 		t.Fatalf("X-MCP-Subscription-Id = %q", gotSubID)

@@ -23,8 +23,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -137,14 +135,6 @@ type webhookEngine struct {
 	// one is not (the spec prices at-least-once, receivers own their
 	// cursors).
 	lastSeq map[string]int64
-
-	// msgIDs reuses one webhook-id per delivered message, keyed
-	// (subscription, seq): minted at the first attempt, reused across
-	// that message's retries (SEP-3415: per-message identity — a retry
-	// carries the same id, a different event never does), freed at
-	// resolution. Entries orphaned by a teardown are bounded by the
-	// map's lifetime and swept there.
-	msgIDs map[string]string
 }
 
 // deliveryQueue is the seam type the engine consumes; it is
@@ -242,22 +232,7 @@ func (e *webhookEngine) pass(ctx context.Context) {
 
 // deliver runs one batch for one subscription.
 func (e *webhookEngine) deliver(ctx context.Context, sub store.WebhookSubscription) {
-	dues, err := e.queue.Fetch(ctx, sub.StreamID, sub.ID, engineBatch)
-	if err != nil || len(dues) == 0 {
-		return
-	}
-
-	// Subscribe validated the current secret; an undecodable stored
-	// one means the row predates a change and can never deliver —
-	// teardown rather than retry forever.
-	if _, err := delivery.DecodeSecret(sub.Secret); err != nil {
-		e.s.opts.Logger.Error("webhook subscription has an undecodable secret", "subscription_id", sub.ID)
-		e.teardown(ctx, sub)
-		return
-	}
-	secrets := e.signingSecrets(sub)
-
-	// The ack floor, read once per batch (#9): every body this batch
+	// The ack floor, read once per pass (#9): every body this batch
 	// carries it as its cursor — the watermark, never the event's own
 	// position. Staleness within the batch is strictly safe: acks
 	// issued mid-batch are not reflected, so a stamped cursor can only
@@ -275,6 +250,31 @@ func (e *webhookEngine) deliver(ctx context.Context, sub store.WebhookSubscripti
 	if err != nil {
 		return
 	}
+	// Reclaim message ids the floor has passed — resolved deliveries
+	// and crash orphans, on every pass, idle included: a resolved
+	// delivery's row is one tick of garbage even if nothing further
+	// ever arrives, and a pending or mid-attempt message always sits
+	// above the floor, so the sweep cannot take a live identity
+	// (issue #14). The idle-pass cost is the Info read above, one
+	// broker round trip the pass's Fetch wait already dominates.
+	// Best-effort: a transient store error retries on the next pass.
+	_ = e.s.opts.Store.DeleteWebhookMsgIDsAtOrBelow(ctx, sub.ID, floor)
+
+	dues, err := e.queue.Fetch(ctx, sub.StreamID, sub.ID, engineBatch)
+	if err != nil || len(dues) == 0 {
+		return
+	}
+
+	// Subscribe validated the current secret; an undecodable stored
+	// one means the row predates a change and can never deliver —
+	// teardown rather than retry forever.
+	if _, err := delivery.DecodeSecret(sub.Secret); err != nil {
+		e.s.opts.Logger.Error("webhook subscription has an undecodable secret", "subscription_id", sub.ID)
+		e.teardown(ctx, sub)
+		return
+	}
+	secrets := e.signingSecrets(sub)
+
 	// Gap detection seeds from that floor on this process's first pass
 	// over the subscription — lastSeq carries the highest position
 	// handed toward this receiver, advisory only (after a restart with
@@ -302,7 +302,7 @@ func (e *webhookEngine) deliver(ctx context.Context, sub store.WebhookSubscripti
 		// event, best-effort: its failure changes nothing about the
 		// event's own attempt.
 		if due.Seq() > seen+1 {
-			e.postEnvelope(ctx, sub, secrets, &gapEnvelope{
+			e.postEnvelope(ctx, sub, secrets, "gap", &gapEnvelope{
 				Type:   "gap",
 				Cursor: encodePollCursor(sub.StreamID, due.Seq()-1),
 			})
@@ -354,11 +354,22 @@ func (e *webhookEngine) attempt(ctx context.Context, sub store.WebhookSubscripti
 
 	// The webhook-id is the transport message identity, minted once
 	// per delivered message and REUSED across that message's retries
-	// (SEP-3415) — never derived from eventId, never shared between
-	// events. Entries free at resolution.
-	mkey := sub.ID + "\x00" + strconv.FormatInt(due.Seq(), 10)
-	id, ok := e.msgIDs[mkey]
-	if !ok {
+	// AND across restarts (SEP-3415) — never derived from eventId,
+	// never shared between events. It persists keyed (subscription,
+	// seq) in the store (migration 0008, issue #14): a restart's
+	// redelivery reads the same identity back, so a receiver deduping
+	// on webhook-id cannot double-process the retry. Reclamation is
+	// the pass's floor sweep, never a resolution-path delete — the row
+	// outlives the ack by construction, so a crash mid-resolution
+	// costs one orphan row, never a changed identity.
+	id, serr := e.s.opts.Store.WebhookMsgID(ctx, sub.ID, due.Seq())
+	if serr != nil && !errors.Is(serr, store.ErrNotFound) {
+		// No identity, no POST: fail this attempt closed and let the
+		// broker's redelivery retry it.
+		_ = due.Nak(ctx, e.retry(due.Attempts()))
+		return
+	}
+	if errors.Is(serr, store.ErrNotFound) {
 		minted, merr := delivery.MintID("msg_", 16)
 		if merr != nil {
 			// CSPRNG failure (never in practice): leave the due in
@@ -366,8 +377,10 @@ func (e *webhookEngine) attempt(ctx context.Context, sub store.WebhookSubscripti
 			_ = e.s.opts.Store.MarkWebhookError(ctx, sub.ID, "timeout", now)
 			return
 		}
-		id = minted
-		e.msgIDs[mkey] = minted
+		if id, serr = e.s.opts.Store.EnsureWebhookMsgID(ctx, sub.ID, due.Seq(), minted); serr != nil {
+			_ = due.Nak(ctx, e.retry(due.Attempts()))
+			return
+		}
 	}
 
 	// The row can vanish between the batch check and this POST.
@@ -389,14 +402,12 @@ func (e *webhookEngine) attempt(ctx context.Context, sub store.WebhookSubscripti
 	category := deliveryErrorCategory(resp, err)
 
 	if err == nil && resp.StatusCode/100 == 2 {
-		delete(e.msgIDs, mkey)
 		_ = due.Ack(ctx)
 		_ = e.s.opts.Store.MarkWebhookDelivered(ctx, sub.ID, now)
 		return
 	}
 	if err == nil && (resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusRequestEntityTooLarge) {
 		// Non-retryable: consumed, categorically recorded.
-		delete(e.msgIDs, mkey)
 		_ = due.Ack(ctx)
 		_ = e.s.opts.Store.MarkWebhookError(ctx, sub.ID, category, now)
 		return
@@ -412,11 +423,10 @@ func (e *webhookEngine) attempt(ctx context.Context, sub store.WebhookSubscripti
 	// through the broker's redelivery: no lie told, one more chance
 	// taken — the right side of that trade.
 	if due.Attempts() >= maxAttempts {
-		e.postEnvelope(ctx, sub, secrets, &gapEnvelope{
+		e.postEnvelope(ctx, sub, secrets, "gap", &gapEnvelope{
 			Type:   "gap",
 			Cursor: encodePollCursor(sub.StreamID, due.Seq()),
 		})
-		delete(e.msgIDs, mkey)
 		_ = due.Ack(ctx)
 		_ = e.s.opts.Store.MarkWebhookError(ctx, sub.ID, category, now)
 		return
@@ -477,7 +487,7 @@ func (e *webhookEngine) stillGranted(ctx context.Context, id string) (bool, erro
 // though it cannot resubscribe through this grant again.
 func (e *webhookEngine) terminate(ctx context.Context, sub store.WebhookSubscription) {
 	if secrets := e.signingSecrets(sub); len(secrets) > 0 {
-		e.postEnvelope(ctx, sub, secrets, &terminatedEnvelope{
+		e.postEnvelope(ctx, sub, secrets, "terminated", &terminatedEnvelope{
 			Type: "terminated",
 			Error: jsonrpc.Error{
 				Code:    codeForbidden,
@@ -497,28 +507,23 @@ func (e *webhookEngine) terminate(ctx context.Context, sub store.WebhookSubscrip
 // it (eviction clears pending at the age ceiling) and the stream's own
 // deletion removes the consumer with the stream. Accepted for v0.1;
 // revisit only if consumer accounting ever matters operationally.
+// Message ids die with the row — webhook_msg_ids cascades on the
+// subscription delete (migration 0008), nothing left to sweep here.
 func (e *webhookEngine) teardown(ctx context.Context, sub store.WebhookSubscription) {
 	_ = e.s.opts.Store.DeleteWebhookSubscription(ctx, sub.ID)
 	_ = e.queue.Remove(ctx, sub.StreamID, sub.ID)
 	delete(e.lastSeq, sub.ID)
-	// Free this subscription's message ids — reused across retries,
-	// meaningless after the subscription is gone.
-	prefix := sub.ID + "\x00"
-	for k := range e.msgIDs {
-		if strings.HasPrefix(k, prefix) {
-			delete(e.msgIDs, k)
-		}
-	}
 }
 
-// postEnvelope sends a non-event envelope (gap, terminated) — minted
-// id, best-effort, never retried.
-func (e *webhookEngine) postEnvelope(ctx context.Context, sub store.WebhookSubscription, secrets [][]byte, env any) {
+// postEnvelope sends a non-event envelope (gap, terminated) — its id in
+// the spec's msg_<type>_<random> form (issue #14), best-effort, never
+// retried.
+func (e *webhookEngine) postEnvelope(ctx context.Context, sub store.WebhookSubscription, secrets [][]byte, typ string, env any) {
 	body, err := json.Marshal(env)
 	if err != nil {
 		return
 	}
-	id, err := delivery.MintID("ntx_", 16)
+	id, err := delivery.MintID("msg_"+typ+"_", 16)
 	if err != nil {
 		return
 	}

@@ -122,13 +122,26 @@ func TestPushStreamConcurrencyCap(t *testing.T) {
 	}
 }
 
+// firstText returns a CallToolResult's first text content, without the
+// fail-on-error contract of callToolText — refusal tests need to read
+// the error payload instead of dying on it.
+func firstText(res *mcp.CallToolResult) string {
+	for _, c := range res.Content {
+		if tc, ok := c.(*mcp.TextContent); ok {
+			return tc.Text
+		}
+	}
+	return ""
+}
+
 // TestConformanceProfileControls pins the fixture profile: present and
-// faithful when enabled, absent when not. The tools are conformance
-// plumbing (NOTIMUX_CONFORMANCE_CONTROLS, never production), and the
-// suite reads each as TEXT over tools/call.
+// faithful when enabled, absent when not — and the mint gated to
+// operator accounts (#23). The tools are conformance plumbing
+// (NOTIMUX_CONFORMANCE_CONTROLS, never production), and the suite
+// reads each as TEXT over tools/call.
 func TestConformanceProfileControls(t *testing.T) {
 	ctx := context.Background()
-	ts, st, _, _ := newTestStack(t, Options{ConformanceControls: true, MaxPushStreams: 5})
+	ts, st, _, srv := newTestStack(t, Options{ConformanceControls: true, MaxPushStreams: 5})
 	cs, _ := registerAndConnect(ctx, t, ts, st, "conformance-a")
 
 	names := map[string]bool{}
@@ -156,9 +169,37 @@ func TestConformanceProfileControls(t *testing.T) {
 		t.Fatalf("quota text = %q (err %v), want the suite's {\"name\",\"max\"} shape over webhook.received", quota, err)
 	}
 
+	// subscribe_as with no operator allowlist refuses every caller
+	// (#23): the empty default fails closed — the knob named in the
+	// error, no fixture account, no row.
+	other := map[string]any{"principal": "conformance-tenant-b", "name": "github.webhook", "url": "https://cb.example.com/cross"}
+	refused, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "events_conformance_subscribe_as", Arguments: other})
+	if err != nil {
+		t.Fatalf("subscribe_as: %v", err)
+	}
+	if !refused.IsError {
+		t.Fatal("subscribe_as without an operator allowlist should refuse")
+	}
+	if msg := firstText(refused); !strings.Contains(msg, "NOTIMUX_CONFORMANCE_OPERATORS") {
+		t.Fatalf("refusal = %q, want the knob named", msg)
+	}
+	if _, err := st.AccountByName(ctx, "conformance-fixture:conformance-tenant-b"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("refused call minted a fixture account: %v", err)
+	}
+	if n, err := st.CountAccounts(ctx); err != nil || n != 1 {
+		t.Fatalf("refused call should leave the one registered account: count %d, %v", n, err)
+	}
+
+	// The operator's account, allowlisted the way boot would (the
+	// knob takes account IDs; the suite then runs with this token).
+	operator, err := st.AccountByName(ctx, "conformance-a")
+	if err != nil {
+		t.Fatalf("operator account: %v", err)
+	}
+	srv.opts.ConformanceOperators = []string{operator.ID}
+
 	// subscribe_as: a synthetic second tenant's subscription, answered
 	// as the bare id; the row is deliberately lapsed (inert).
-	other := map[string]any{"principal": "conformance-tenant-b", "name": "github.webhook", "url": "https://cb.example.com/cross"}
 	id := callToolText(t, cs, "events_conformance_subscribe_as", other)
 	if !strings.HasPrefix(id, "sub_") || strings.ContainsAny(id, "{}\"") {
 		t.Fatalf("subscribe_as answered %q, want the bare id text", id)
@@ -202,6 +243,25 @@ func TestConformanceProfileControls(t *testing.T) {
 	}
 	_ = base64.StdEncoding
 	_ = fmt.Sprint
+
+	// A non-allowlisted caller is refused even after a legit mint —
+	// but subscription_exists, read-only and fixture-namespace-only,
+	// still answers for them: the accepted residual, pinned.
+	stranger, _ := registerAndConnect(ctx, t, ts, st, "conformance-stranger")
+	if got := callToolText(t, stranger, "events_conformance_subscription_exists", other); got != "true" {
+		t.Fatalf("subscription_exists for a non-allowlisted caller = %q, want \"true\"", got)
+	}
+	strangerArgs := map[string]any{"principal": "conformance-tenant-c", "name": "github.webhook", "url": "https://cb.example.com/cross"}
+	refusedStranger, err := stranger.CallTool(ctx, &mcp.CallToolParams{Name: "events_conformance_subscribe_as", Arguments: strangerArgs})
+	if err != nil {
+		t.Fatalf("stranger subscribe_as: %v", err)
+	}
+	if !refusedStranger.IsError {
+		t.Fatal("a non-allowlisted caller should be refused even after a legit mint")
+	}
+	if _, err := st.AccountByName(ctx, "conformance-fixture:conformance-tenant-c"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("stranger minted a fixture account: %v", err)
+	}
 
 	// And absent when the profile is off: the default stack serves no
 	// fixture tools.

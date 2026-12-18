@@ -27,6 +27,18 @@ PROXY=9099
 WORK=$(mktemp -d /tmp/notimux-conf.XXXXXX)
 trap 'kill $SEED_PID $PROXY_PID $SERVER_PID 2>/dev/null || true; rm -rf "$WORK"' EXIT
 
+# wait_healthy fails the run when the server never answers — a dead
+# throwaway is a failed run, not a quiet continue (#23's fold: the old
+# loop treated a dead server as success).
+wait_healthy() {
+    for _ in $(seq 1 50); do
+        curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null && return 0
+        sleep 0.1
+    done
+    echo "notimux on :$PORT never answered /healthz" >&2
+    exit 1
+}
+
 echo "== building notimux + harness into $WORK"
 go build -o "$WORK/notimux" ./cmd/notimux
 go build -o "$WORK/conformance" ./scripts/conformance
@@ -39,14 +51,26 @@ NOTIMUX_CONFORMANCE_CONTROLS=true \
 "$WORK/notimux" serve --addr "127.0.0.1:$PORT" --db "$WORK/conf.db" --jsdir "$WORK/js" \
     --base-url "http://127.0.0.1:$PORT" >/dev/null 2>&1 &
 SERVER_PID=$!
-
-for _ in $(seq 1 50); do
-    curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null && break
-    sleep 0.1
-done
+wait_healthy
 
 echo "== registering account + github stream"
 eval "$("$WORK/conformance" setup -base "http://127.0.0.1:$PORT")"
+
+echo "== restarting notimux with the runner account as the operator (#23)"
+# subscribe_as mints only for operator accounts. The server had to
+# exist before setup could register one, so it restarts here — same
+# binary, same db, so the account and stream survive — with the
+# harness's own throwaway account as the only operator. A real server
+# still requires an explicit id at boot. Only after the old process is
+# dead (WAL released for the same --db), and the run fails unless the
+# new one answers /healthz.
+kill "$SERVER_PID"
+wait "$SERVER_PID" 2>/dev/null || true
+NOTIMUX_CONFORMANCE_CONTROLS=true NOTIMUX_CONFORMANCE_OPERATORS="$AGENT_ID" \
+"$WORK/notimux" serve --addr "127.0.0.1:$PORT" --db "$WORK/conf.db" --jsdir "$WORK/js" \
+    --base-url "http://127.0.0.1:$PORT" >/dev/null 2>&1 &
+SERVER_PID=$!
+wait_healthy
 
 echo "== starting adapter proxy on :$PROXY (auth injected, catalog examples)"
 "$WORK/conformance" proxy -upstream "http://127.0.0.1:$PORT" -addr "127.0.0.1:$PROXY" \

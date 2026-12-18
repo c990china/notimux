@@ -88,10 +88,11 @@ func newWebhookStackWithKey(t *testing.T, relaxGuard bool, key []byte) (*httptes
 
 // receivedPost is one callback POST as the receiver saw it. Key is the
 // dedup identity the receiver actually uses: the body's eventId for
-// event posts (per SEP-3415 the webhook-id is a per-attempt message
-// identity, never derived from eventId), the webhook-id for envelopes.
+// event posts (per SEP-3415 the webhook-id is one per delivered
+// message — stable across that message's retries and restarts, issue
+// #14 — and never derived from eventId), the webhook-id for envelopes.
 type receivedPost struct {
-	ID     string // webhook-id — minted per attempt
+	ID     string // webhook-id — one per delivered message (#14)
 	Key    string // dedup identity (eventId for events)
 	SubID  string // X-MCP-Subscription-Id
 	TS     string // webhook-timestamp
@@ -138,9 +139,9 @@ func (r *deliveryReceiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 
 	// The dedup key a real receiver uses: the body's eventId for
-	// event posts (SEP-3415 — the webhook-id is a per-attempt message
-	// identity, never derived from eventId); the webhook-id for
-	// non-event envelopes.
+	// event posts (SEP-3415 — the webhook-id is one per delivered
+	// message, stable across retries and restarts, never derived from
+	// eventId); the webhook-id for non-event envelopes.
 	id := req.Header.Get("webhook-id")
 	key := id
 	if probe.Type == "" {
@@ -339,7 +340,7 @@ func TestWebhookRetryThenSuccess(t *testing.T) {
 	secretString := testWhsec(t)
 	_, streamID, token := streamWithSource(t, st, "github")
 	cs := subscribeClient(ctx, t, ts.URL, token)
-	mustSubscribe(ctx, t, cs, "github.webhook", streamID, rs.URL, secretString, nil)
+	res := mustSubscribe(ctx, t, cs, "github.webhook", streamID, rs.URL, secretString, nil)
 
 	appendEnvelope(t, log, streamID, "evt_flaky", time.Now())
 
@@ -376,6 +377,13 @@ func TestWebhookRetryThenSuccess(t *testing.T) {
 	if again.DeliveryStatus.LastError != nil {
 		t.Fatalf("lastError = %v after eventual success", *again.DeliveryStatus.LastError)
 	}
+
+	// #14: resolution reclaims the persisted id — the ack floor passes
+	// the position and the engine pass's sweep takes the row.
+	waitFor(t, 3*time.Second, "the persisted msg id reclaimed", func() bool {
+		_, err := st.WebhookMsgID(ctx, res.ID, 1)
+		return errors.Is(err, store.ErrNotFound)
+	})
 }
 
 // TestWebhookGiveUp proves the bounded-retry contract: five attempts,
@@ -427,6 +435,10 @@ func TestWebhookGiveUp(t *testing.T) {
 	}
 	if seq, err := decodePollCursor(gapBody.Cursor, streamID); err != nil || seq != 1 {
 		t.Fatalf("gap cursor = seq %d (%v), want 1 — the abandoned position", seq, err)
+	}
+	// #14: the envelope's id takes the spec's msg_<type>_<random> form.
+	if !strings.HasPrefix(gaps[0].ID, "msg_gap_") {
+		t.Fatalf("gap envelope id = %q, want msg_gap_ prefix", gaps[0].ID)
 	}
 
 	// The receipt is categorical (the spec's enum) and visible on the
@@ -525,6 +537,10 @@ func TestWebhookTerminatedOnStreamDelete(t *testing.T) {
 	})
 	post := recv.envelopePosts("terminated")[0]
 	verifyPostSig(t, secret, post)
+	// #14: the envelope's id takes the spec's msg_<type>_<random> form.
+	if !strings.HasPrefix(post.ID, "msg_terminated_") {
+		t.Fatalf("terminated envelope id = %q, want msg_terminated_ prefix", post.ID)
+	}
 	if post.SubID != res.ID {
 		t.Fatalf("terminated envelope sub id = %q", post.SubID)
 	}
@@ -592,6 +608,10 @@ func TestWebhookGapOnEviction(t *testing.T) {
 	}
 	if seq, err := decodePollCursor(body.Cursor, streamID); err != nil || seq != 2 {
 		t.Fatalf("gap cursor = seq %d (%v), want 2", seq, err)
+	}
+	// #14: the envelope's id takes the spec's msg_<type>_<random> form.
+	if !strings.HasPrefix(gap.ID, "msg_gap_") {
+		t.Fatalf("gap envelope id = %q, want msg_gap_ prefix", gap.ID)
 	}
 	// evt_two was evicted before delivery: it must never arrive.
 	if recv.attemptsFor("evt_two") != 0 {

@@ -591,9 +591,7 @@ func TestSubscribeStaleFirstUpsertLeavesActiveGrant(t *testing.T) {
 
 	// Two gates: the first parks the lapsed call before its upsert
 	// (the lookup→upsert window), the second fails its handshake after
-	// the winner has delivered. Registered before rs.Close so a
-	// failed test can never hang cleanup; the select keeps the close
-	// idempotent.
+	// the winner has delivered.
 	seamRelease := make(chan struct{})
 	handshakeRelease := make(chan struct{})
 	closeOnce := func(ch chan struct{}) {
@@ -603,7 +601,6 @@ func TestSubscribeStaleFirstUpsertLeavesActiveGrant(t *testing.T) {
 			close(ch)
 		}
 	}
-	t.Cleanup(func() { closeOnce(seamRelease); closeOnce(handshakeRelease) })
 
 	recv := &echoReceiver{stallFirstVerify: handshakeRelease}
 	rs := httptest.NewTLSServer(recv.handler())
@@ -621,6 +618,13 @@ func TestSubscribeStaleFirstUpsertLeavesActiveGrant(t *testing.T) {
 
 	acct, streamID, token := streamWithSource(t, st, "github")
 	lapsed := subscribeClient(ctx, t, ts.URL, token)
+	cached := subscribeClient(ctx, t, ts.URL, token)
+
+	// The gates unwind FIRST in cleanup (LIFO: registered after the
+	// client sessions, whose Close waits on the in-flight call), so a
+	// parked call never blocks the sequence; the select keeps each
+	// close idempotent.
+	t.Cleanup(func() { closeOnce(seamRelease); closeOnce(handshakeRelease) })
 
 	// Call A: cache empty (a lapse is just an empty cache row), no
 	// row at its lookup — a first subscribe bound for pending. It
@@ -647,7 +651,7 @@ func TestSubscribeStaleFirstUpsertLeavesActiveGrant(t *testing.T) {
 	// Call C: same key, cache hit, lookup still misses — a first
 	// subscribe that activates in one write and provisions its
 	// consumer, with no handshake of its own.
-	saved := mustSubscribe(ctx, t, subscribeClient(ctx, t, ts.URL, token),
+	saved := mustSubscribe(ctx, t, cached,
 		"github.webhook", streamID, rs.URL, testWhsec(t), nil)
 	if !queue.Exists(streamID, saved.ID) {
 		t.Fatal("consumer missing after the cache-hit activation")

@@ -59,6 +59,10 @@ func TestAllowedIPTable(t *testing.T) {
 	allowed := []string{
 		"8.8.8.8", "1.1.1.1", "93.184.216.34",
 		"2606:4700:4700::1111", "2001:4860:4860::8888",
+		// Inside 2001::/23 but outside 2001::/32 — the PCP anycast
+		// (globally reachable). Pins the Teredo prefix's boundary: a
+		// widening typo to /23 would block it.
+		"2001:1::1",
 	}
 	blocked := []string{
 		// IPv4 specials and privates.
@@ -70,12 +74,14 @@ func TestAllowedIPTable(t *testing.T) {
 		"203.0.113.9", "224.0.0.1", "240.0.0.1", "255.255.255.255",
 		// IPv6 specials.
 		"::", "::1", "100::", "2001:db8::1", "2002:0102:0304::1",
-		"2001::1",    // Teredo
-		"2001:2::1",  // benchmarking
-		"2001:10::1", // deprecated ORCHID
-		"2001:20::1", // ORCHIDv2
-		"3fff::1",    // documentation (RFC 9637)
-		"fec0::1",    // deprecated site-local
+		"100:0:0:1::1", // dummy prefix (RFC 9780) — outside 100::/64
+		"2001::1",      // Teredo
+		"2001:2::1",    // benchmarking
+		"2001:10::1",   // deprecated ORCHID
+		"2001:20::1",   // ORCHIDv2
+		"3fff::1",      // documentation (RFC 9637)
+		"5f00::1",      // SRv6 SIDs (RFC 9602)
+		"fec0::1",      // deprecated site-local
 		"fc00::1", "fd12:3456::1", "fe80::1", "ff02::1",
 		// Embedding edge cases.
 		"::ffff:127.0.0.1",         // IPv4-mapped loopback

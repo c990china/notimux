@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 )
 
@@ -13,9 +12,9 @@ import (
 // owned state behind the store layer like every other SQL table
 // (ROADMAP.md §3 invariant 3, §6, migration 0004). Per-subscription
 // whsec_ secrets are sealed at rest exactly like ingestion configs
-// (ROADMAP.md §8): signing needs the bytes, so encryption, never
-// hashing. Delivery position lives in the broker, never here — one
-// owner per fact.
+// (ROADMAP.md §8) — bound to their row (issue #24): signing needs the
+// bytes, so encryption, never hashing. Delivery position lives in the
+// broker, never here — one owner per fact.
 
 // Subscription lifecycle states. Verification runs inside the
 // events/subscribe call: only a FIRST subscribe is pending, and only
@@ -80,6 +79,11 @@ type WebhookSubscription struct {
 // revoked is not extended — ErrCreatorRevoked, and the dead row is
 // removed so the identity key is free for a later subscribe. The stored
 // row is read back into sub so the caller sees the surviving identity.
+// The secret is sealed bound to sub.ID (issue #24), so an upsert whose
+// id differs from the surviving row's id fails at that read-back
+// instead of silently discarding the caller's id — production callers
+// pass the id derived from the identity key, which the conflict keeps,
+// so this is unreachable in practice.
 func (s *Store) UpsertWebhookSubscription(ctx context.Context, sub *WebhookSubscription, rotationGrace time.Duration) error {
 	if sub.CreatedByToken != "" {
 		revoked, err := s.TokenRevoked(ctx, sub.CreatedByToken)
@@ -92,7 +96,7 @@ func (s *Store) UpsertWebhookSubscription(ctx context.Context, sub *WebhookSubsc
 	}
 	stored := sub.Secret
 	if s.gcm != nil {
-		sealed, err := sealConfig(s.gcm, []byte(sub.Secret))
+		sealed, err := sealConfig(s.gcm, []byte(sub.Secret), []byte(sub.ID))
 		if err != nil {
 			return fmt.Errorf("store: seal webhook secret: %w", err)
 		}
@@ -361,8 +365,12 @@ func (s *Store) queryWebhookSubscription(ctx context.Context, query string, args
 	if err != nil {
 		return WebhookSubscription{}, err
 	}
-	if err := s.unsealWebhookSecret(&sub); err != nil {
+	reseals, err := s.unsealWebhookSecret(&sub)
+	if err != nil {
 		return WebhookSubscription{}, err
+	}
+	if len(reseals) > 0 {
+		s.flushSecretReseals(ctx, sub.ID, reseals)
 	}
 	return sub, nil
 }
@@ -374,39 +382,101 @@ func (s *Store) queryWebhookSubscriptions(ctx context.Context, query string, arg
 	}
 	defer rows.Close()
 	var subs []WebhookSubscription
+	// Legacy re-seals queue up here and flush only after the read
+	// cursor closes — never write through an open scan.
+	type pendingReseal struct {
+		subID   string
+		reseals []secretReseal
+	}
+	var pending []pendingReseal
 	for rows.Next() {
 		sub, err := scanWebhookSubscription(rows)
 		if err != nil {
 			return nil, err
 		}
-		if err := s.unsealWebhookSecret(&sub); err != nil {
+		reseals, err := s.unsealWebhookSecret(&sub)
+		if err != nil {
 			return nil, err
+		}
+		if len(reseals) > 0 {
+			pending = append(pending, pendingReseal{sub.ID, reseals})
 		}
 		subs = append(subs, sub)
 	}
-	return subs, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, p := range pending {
+		s.flushSecretReseals(ctx, p.subID, p.reseals)
+	}
+	return subs, nil
+}
+
+// secretReseal is one pending in-place legacy migration: column's old
+// enc1 blob, replaced by a fresh enc2 seal bound to the row.
+type secretReseal struct {
+	column  string // "secret" or "prev_secret" — fixed internal set, never caller input
+	oldBlob string
+	newBlob string
 }
 
 // unsealWebhookSecret decrypts the stored secrets — the current one and
 // a rotation's previous one (copied verbatim, so it carries the same
-// sealed prefix). Rows written before encryption was configured (no
-// prefix) pass through unchanged — the same tolerant legacy path as
-// ingestion configs.
-func (s *Store) unsealWebhookSecret(sub *WebhookSubscription) error {
+// sealed prefix and the same row binding). Both open bound to the row
+// id (issue #24); a blob copied onto this row from another does not
+// open. Rows written before encryption was configured (no prefix) pass
+// through unchanged — the same tolerant legacy path as ingestion
+// configs. Legacy enc1 blobs open the old nil-AAD way and queue a
+// re-seal the caller flushes when its read cursor allows writes.
+func (s *Store) unsealWebhookSecret(sub *WebhookSubscription) ([]secretReseal, error) {
 	if s.gcm == nil {
-		return nil
+		return nil, nil
 	}
-	for _, field := range []*string{&sub.Secret, &sub.PrevSecret} {
-		if *field == "" || !strings.HasPrefix(*field, encPrefix) {
+	id := []byte(sub.ID)
+	var reseals []secretReseal
+	for _, f := range []struct {
+		column string
+		field  *string
+	}{
+		{"secret", &sub.Secret},
+		{"prev_secret", &sub.PrevSecret},
+	} {
+		if *f.field == "" || !isSealed(*f.field) {
 			continue
 		}
-		plain, err := openConfig(s.gcm, *field)
+		plain, legacy, err := openConfig(s.gcm, *f.field, id)
 		if err != nil {
-			return fmt.Errorf("store: unseal webhook secret: %w", err)
+			return nil, fmt.Errorf("store: unseal webhook secret: %w", err)
 		}
-		*field = string(plain)
+		if legacy {
+			sealed, serr := sealConfig(s.gcm, plain, id)
+			if serr != nil {
+				return nil, fmt.Errorf("store: unseal webhook secret: %w", serr)
+			}
+			reseals = append(reseals, secretReseal{f.column, *f.field, sealed})
+		}
+		*f.field = string(plain)
 	}
-	return nil
+	return reseals, nil
+}
+
+// flushSecretReseals applies pending legacy migrations as compare-and-
+// swap updates on the exact old blob. A lost CAS means a concurrent
+// write replaced the column with a fresh enc2 seal already — drop the
+// migration quietly. A failed write leaves the row legacy; the next
+// read queues it again. It touches only the sealed column — never
+// updated_at: the stale-pending sweep filters on it, and an at-rest
+// format migration is not a subscription change.
+func (s *Store) flushSecretReseals(ctx context.Context, subID string, reseals []secretReseal) {
+	for _, r := range reseals {
+		if _, err := s.db.ExecContext(ctx,
+			`UPDATE webhook_subscriptions SET `+r.column+` = ? WHERE id = ? AND `+r.column+` = ?`,
+			r.newBlob, subID, r.oldBlob,
+		); err != nil {
+			s.logger.Warn("webhook secret re-seal failed (non-fatal; retried on next read)",
+				"subscription", subID, "column", r.column, "error", err)
+		}
+	}
 }
 
 func scanWebhookSubscription(row interface{ Scan(...any) error }) (WebhookSubscription, error) {

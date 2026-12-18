@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -611,5 +612,177 @@ func TestTokenRevokedDoesNotTouchUsage(t *testing.T) {
 	revoked, err = st.TokenRevoked(ctx, tok.ID)
 	if err != nil || !revoked {
 		t.Fatalf("revoked token: revoked=%v err=%v", revoked, err)
+	}
+}
+
+// TestWebhookSecretBoundToRow pins issue #24's attack on the webhook
+// side: a keyless database writer copies their own sealed secret onto
+// another subscription's row. The copy does not open; the home row is
+// unaffected.
+func TestWebhookSecretBoundToRow(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st := openEncrypted(t, dir+"/n.db", "", make([]byte, 32))
+	acct, err := st.CreateAccount(ctx, "bound")
+	if err != nil {
+		t.Fatalf("account: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+
+	home := newWebhookRow(acct.ID, "sub_home", WebhookSubActive, now, now)
+	home.Secret = "whsec_home"
+	if err := st.UpsertWebhookSubscription(ctx, &home, time.Hour); err != nil {
+		t.Fatalf("upsert home: %v", err)
+	}
+	victim := newWebhookRow(acct.ID, "sub_victim", WebhookSubActive, now, now)
+	victim.Secret = "whsec_victim"
+	if err := st.UpsertWebhookSubscription(ctx, &victim, time.Hour); err != nil {
+		t.Fatalf("upsert victim: %v", err)
+	}
+
+	var blob string
+	if err := st.db.QueryRowContext(ctx,
+		`SELECT secret FROM webhook_subscriptions WHERE id = ?`, home.ID,
+	).Scan(&blob); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx,
+		`UPDATE webhook_subscriptions SET secret = ? WHERE id = ?`,
+		blob, victim.ID,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.GetWebhookSubscription(ctx, victim.ID); err == nil {
+		t.Fatal("a blob copied onto another row should not open as that row")
+	}
+	row, err := st.GetWebhookSubscription(ctx, home.ID)
+	if err != nil || row.Secret != "whsec_home" {
+		t.Fatalf("home row should still open: %q, %v", row.Secret, err)
+	}
+}
+
+// TestWebhookLegacyBlobResealOnRead: enc1-era secret and prev_secret
+// blobs read through the old nil-AAD way, and the read re-seals both
+// in place bound to the row — inline on the single-row path, deferred
+// until the cursor closes on the list path.
+func TestWebhookLegacyBlobResealOnRead(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	key := make([]byte, 32)
+	st := openEncrypted(t, dir+"/n.db", "", key)
+	acct, err := st.CreateAccount(ctx, "legacy-enc1")
+	if err != nil {
+		t.Fatalf("account: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	seed := func(id string) {
+		t.Helper()
+		if _, err := st.db.ExecContext(ctx, `
+			INSERT INTO webhook_subscriptions
+				(id, owner_account, stream_id, url, event_name, arguments,
+				 secret, prev_secret, status, expires_at, created_at, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			id, acct.ID, "strm_ws_"+id, "https://cb.example.com/"+id,
+			"github.webhook", `{"stream":"strm_ws_`+id+`"}`,
+			sealLegacy(t, key, []byte("whsec_"+id)),
+			sealLegacy(t, key, []byte("whsec_prev_"+id)),
+			WebhookSubActive,
+			formatTime(now.Add(24*time.Hour)), formatTime(now), formatTime(now),
+		); err != nil {
+			t.Fatalf("seed %s: %v", id, err)
+		}
+	}
+	seed("sub_leg_inline")
+	seed("sub_leg_list")
+
+	// Single-row path: the read migrates immediately.
+	row, err := st.GetWebhookSubscription(ctx, "sub_leg_inline")
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if row.Secret != "whsec_sub_leg_inline" || row.PrevSecret != "whsec_prev_sub_leg_inline" {
+		t.Fatalf("legacy blobs should read through: secret=%q prev=%q", row.Secret, row.PrevSecret)
+	}
+	var secret, prev string
+	if err := st.db.QueryRowContext(ctx,
+		`SELECT secret, prev_secret FROM webhook_subscriptions WHERE id = ?`, "sub_leg_inline",
+	).Scan(&secret, &prev); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(secret, "enc2:") || !strings.HasPrefix(prev, "enc2:") {
+		t.Fatalf("legacy blobs were not re-sealed in place: %q %q", secret, prev)
+	}
+
+	// List path: the migration flushes after the cursor closes.
+	subs, err := st.ListWebhookSubscriptions(ctx)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	sawListRow := false
+	for _, sub := range subs {
+		if sub.ID != "sub_leg_list" {
+			continue
+		}
+		sawListRow = true
+		if sub.Secret != "whsec_sub_leg_list" || sub.PrevSecret != "whsec_prev_sub_leg_list" {
+			t.Fatalf("legacy row should read through the list path: secret=%q prev=%q",
+				sub.Secret, sub.PrevSecret)
+		}
+	}
+	if !sawListRow {
+		t.Fatal("seeded list row not returned")
+	}
+	if err := st.db.QueryRowContext(ctx,
+		`SELECT secret, prev_secret FROM webhook_subscriptions WHERE id = ?`, "sub_leg_list",
+	).Scan(&secret, &prev); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(secret, "enc2:") || !strings.HasPrefix(prev, "enc2:") {
+		t.Fatalf("list-path legacy blobs were not re-sealed: %q %q", secret, prev)
+	}
+}
+
+// TestUpsertDivergentIDRefused pins the contract issue #24 tightens:
+// the secret is sealed bound to the caller's id, so an upsert whose id
+// differs from the surviving row's id would write a secret the row can
+// never open — it fails at read-back instead of silently discarding
+// the caller's id. Production callers pass the derived id, which the
+// conflict keeps, so this is unreachable in practice. Recovery from a
+// row poisoned this way is delete and re-subscribe.
+func TestUpsertDivergentIDRefused(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st := openEncrypted(t, dir+"/n.db", "", make([]byte, 32))
+	acct, err := st.CreateAccount(ctx, "divergent")
+	if err != nil {
+		t.Fatalf("account: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+
+	original := newWebhookRow(acct.ID, "sub_keep", WebhookSubActive, now, now)
+	if err := st.UpsertWebhookSubscription(ctx, &original, time.Hour); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+
+	divergent := original
+	divergent.ID = "sub_other" // the conflict would discard it
+	divergent.Secret = "whsec_other"
+	if err := st.UpsertWebhookSubscription(ctx, &divergent, time.Hour); err == nil {
+		t.Fatal("divergent-id upsert should fail at read-back")
+	}
+	if _, err := st.GetWebhookSubscription(ctx, original.ID); err == nil {
+		t.Fatal("the poisoned row should refuse to open — delete and re-subscribe to recover")
+	}
+
+	// Recovery: the row is gone, so the next upsert is a fresh insert
+	// whose id matches its seal.
+	if err := st.DeleteWebhookSubscription(ctx, original.ID); err != nil {
+		t.Fatalf("delete poisoned row: %v", err)
+	}
+	fresh := original
+	fresh.Secret = "whsec_fresh"
+	if err := st.UpsertWebhookSubscription(ctx, &fresh, time.Hour); err != nil {
+		t.Fatalf("re-subscribe after delete: %v", err)
 	}
 }

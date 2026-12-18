@@ -892,3 +892,29 @@ func TestWebhookMsgIDLifecycle(t *testing.T) {
 		t.Fatalf("id rows survived the subscription row: %v", err)
 	}
 }
+
+// TestCountWebhookSubscriptionsExcludesPending pins what the
+// per-account cap counts (issue #13): the rows that actually cost a
+// delivery consumer. A pending row never provisioned — provisioning
+// follows verification — does not count.
+func TestCountWebhookSubscriptionsExcludesPending(t *testing.T) {
+	ctx := context.Background()
+	st := testStore(t)
+	acct, err := st.CreateAccount(ctx, "cap-owner")
+	if err != nil {
+		t.Fatalf("account: %v", err)
+	}
+	now := time.Now()
+	active := newWebhookRow(acct.ID, "sub_cap_active", WebhookSubActive, now, now)
+	if err := st.UpsertWebhookSubscription(ctx, &active, time.Hour); err != nil {
+		t.Fatalf("upsert active: %v", err)
+	}
+	pending := newWebhookRow(acct.ID, "sub_cap_pending", WebhookSubPending, now, now)
+	if err := st.UpsertWebhookSubscription(ctx, &pending, time.Hour); err != nil {
+		t.Fatalf("upsert pending: %v", err)
+	}
+	n, err := st.CountWebhookSubscriptionsByOwner(ctx, acct.ID)
+	if err != nil || n != 1 {
+		t.Fatalf("count = %d, %v; want 1 — the pending row costs no consumer", n, err)
+	}
+}

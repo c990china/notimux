@@ -98,6 +98,7 @@ func serve(args []string) error {
 	invite := fs.String("invite-code", cfg.InviteCode, "registration invite code; empty means open registration")
 	feeds := fs.Bool("feeds", cfg.FeedsEnabled, "serve per-stream RSS feeds at /feeds/{id}.rss (default on)")
 	maxPushStreams := fs.Int64("max-push-streams", cfg.MaxPushStreams, "concurrent events/stream cap per principal — a runaway guard far above honest use (default 64, minimum 3)")
+	maxSubscriptions := fs.Int64("max-subscriptions", cfg.MaxWebhookSubscriptions, "webhook subscriptions per account — a runaway guard; refreshes are never refused (default 64, 0 means unlimited)")
 	conformance := fs.Bool("conformance-controls", cfg.ConformanceControls, "register events_conformance_* fixture tools (conformance instances only, never production)")
 	conformanceOperators := fs.String("conformance-operators", cfg.ConformanceOperatorsRaw, "comma-separated account IDs allowed to call events_conformance_subscribe_as when conformance controls are on; empty refuses all (conformance instances only)")
 	trustedProxies := fs.String("trusted-proxies", cfg.TrustedProxiesRaw, "comma-separated CIDRs or IPs of reverse proxies allowed to set X-Forwarded-For; empty ignores the header")
@@ -115,6 +116,7 @@ func serve(args []string) error {
 	cfg.NATSURL, cfg.JSDir, cfg.InviteCode = *natsURL, *jsDir, *invite
 	cfg.FeedsEnabled = *feeds
 	cfg.MaxPushStreams = *maxPushStreams
+	cfg.MaxWebhookSubscriptions = *maxSubscriptions
 	cfg.ConformanceControls = *conformance
 	if *conformanceOperators != cfg.ConformanceOperatorsRaw {
 		cfg.ConformanceOperatorsRaw = *conformanceOperators
@@ -130,6 +132,9 @@ func serve(args []string) error {
 	}
 	if cfg.MaxPushStreams < 3 {
 		return fmt.Errorf("--max-push-streams must be at least 3 (the spec requires three concurrent streams on one type to stay open)")
+	}
+	if cfg.MaxWebhookSubscriptions < 0 {
+		return fmt.Errorf("--max-subscriptions must not be negative (0 means unlimited)")
 	}
 
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
@@ -219,16 +224,17 @@ func serve(args []string) error {
 	// (M5), and webhook-out (M6) — the bus IS the delivery queue
 	// (JetStream durable pull consumers, ROADMAP §4 seam note).
 	mcpSrv := notimuxmcp.New(notimuxmcp.Options{
-		Streams:              svc,
-		Store:                st,
-		Log:                  b,
-		Queue:                b,
-		Version:              version,
-		Logger:               log,
-		AdvertiseEvents:      true,
-		MaxPushStreams:       cfg.MaxPushStreams,
-		ConformanceControls:  cfg.ConformanceControls,
-		ConformanceOperators: cfg.ConformanceOperators,
+		Streams:                 svc,
+		Store:                   st,
+		Log:                     b,
+		Queue:                   b,
+		Version:                 version,
+		Logger:                  log,
+		AdvertiseEvents:         true,
+		MaxPushStreams:          cfg.MaxPushStreams,
+		MaxWebhookSubscriptions: cfg.MaxWebhookSubscriptions,
+		ConformanceControls:     cfg.ConformanceControls,
+		ConformanceOperators:    cfg.ConformanceOperators,
 	})
 	// A conformance box that forgot the operator list should fail
 	// obviously at boot, not as a mysterious suite failure (#23).

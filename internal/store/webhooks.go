@@ -205,6 +205,22 @@ func (s *Store) ListWebhookSubscriptionsByOwner(ctx context.Context, owner strin
 		WHERE owner_account = ? ORDER BY created_at, id`, owner)
 }
 
+// CountWebhookSubscriptionsByOwner counts the rows that actually cost
+// a delivery consumer — everything non-pending: a pending row never
+// provisioned (provisioning follows verification), while a lapsed
+// grant still holds its JetStream consumer until the grace teardown,
+// so it counts. The per-account cap consults this (issue #13).
+func (s *Store) CountWebhookSubscriptionsByOwner(ctx context.Context, owner string) (int64, error) {
+	var n int64
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM webhook_subscriptions WHERE owner_account = ? AND status <> ?`,
+		owner, WebhookSubPending,
+	).Scan(&n); err != nil {
+		return 0, fmt.Errorf("store: count webhook subscriptions: %w", err)
+	}
+	return n, nil
+}
+
 // ListStalePendingWebhookSubscriptions returns pending rows not
 // refreshed since cutoff — crash leftovers from interrupted verification
 // handshakes. The filter is `updated_at`, deliberately: the idempotent

@@ -27,6 +27,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"net/url"
+	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -78,6 +80,85 @@ const (
 	verificationCacheTTL = 24 * time.Hour
 	verificationTimeout  = 10 * time.Second
 )
+
+// Per-host verification pacing (issue #13, SEP-3415's SHOULD: servers
+// rate-limit verification POSTs per destination host — a server must
+// not become a spam amplifier against one endpoint). One token per
+// host per second, a small burst. The per-(principal, url) cache
+// already spares honest re-subscribes the handshake for a day, so this
+// only binds cross-URL / cross-principal bursts against one host. A
+// dry bucket WAITS within the caller's context — no new error shape on
+// the wire; a hammering caller's excess handshakes queue at the refill
+// rate and lapse into the existing timeout classification. Hard-coded
+// per ROADMAP §9.
+const (
+	verifyHostBurst  = 4
+	verifyHostRefill = time.Second
+)
+
+// verifyHosts paces verification POSTs per destination host: one lazy
+// token bucket per host. Bounded state — one entry per host ever
+// verified against, a few words each.
+type verifyHosts struct {
+	mu      sync.Mutex
+	burst   float64
+	refill  time.Duration
+	buckets map[string]*verifyBucket
+}
+
+type verifyBucket struct {
+	tokens float64
+	last   time.Time
+}
+
+func newVerifyHosts(burst int, refill time.Duration) *verifyHosts {
+	return &verifyHosts{burst: float64(burst), refill: refill}
+}
+
+// take reserves one verification against host, waiting for the next
+// token when the bucket is dry; ctx ends the wait.
+func (v *verifyHosts) take(ctx context.Context, host string) error {
+	for {
+		wait, ok := v.reserve(host)
+		if ok {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+	}
+}
+
+// reserve holds one token for host or reports the wait until one. The
+// lazy refill clamps at the burst; the mutex is never held across a
+// wait, so hosts pace independently.
+func (v *verifyHosts) reserve(host string) (time.Duration, bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	b, ok := v.buckets[host]
+	if !ok {
+		b = &verifyBucket{tokens: v.burst, last: time.Now()}
+		if v.buckets == nil {
+			v.buckets = map[string]*verifyBucket{}
+		}
+		v.buckets[host] = b
+	}
+	now := time.Now()
+	if perSec := 1 / v.refill.Seconds(); perSec > 0 {
+		b.tokens += now.Sub(b.last).Seconds() * perSec
+		if b.tokens > v.burst {
+			b.tokens = v.burst
+		}
+	}
+	b.last = now
+	if b.tokens >= 1 {
+		b.tokens--
+		return 0, true
+	}
+	return time.Duration((1 - b.tokens) * float64(v.refill)), false
+}
 
 // testBeforeSubscribeUpsert, when set, parks a lapsed first subscribe
 // between its identity-key lookup and the upsert — the microseconds-wide
@@ -372,6 +453,26 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 	}
 	refresh := kerr == nil
 
+	// The per-account cap (issue #13): only a FIRST subscribe mints a
+	// new consumer-shaped row — a refresh addresses a live grant and is
+	// never refused for the cap, so an existing instance over the
+	// ceiling keeps working and only new keys are turned away. The
+	// check precedes the handshake and any store write: no receiver
+	// contact, no pending row to clean up. Check-then-act can race two
+	// concurrent first subscribes past the count by one — a runaway
+	// guard, not accounting.
+	if !refresh && s.opts.MaxWebhookSubscriptions > 0 {
+		n, cerr := s.opts.Store.CountWebhookSubscriptionsByOwner(ctx, owner.ID)
+		if cerr != nil {
+			return nil, errInternal("subscription store unavailable")
+		}
+		if n >= s.opts.MaxWebhookSubscriptions {
+			s.opts.Logger.Warn("webhook subscription cap reached",
+				"owner_account", owner.ID, "limit", s.opts.MaxWebhookSubscriptions)
+			return nil, errResourceExhausted("subscriptions", s.opts.MaxWebhookSubscriptions)
+		}
+	}
+
 	// Status on arrival: a cache-covered call is active either way;
 	// only a first subscribe that must still prove its endpoint is
 	// pending.
@@ -541,6 +642,16 @@ func (s *Server) grantGone(ctx context.Context, id string) (bool, error) {
 // verifyCallback runs the handshake with its own timeout; a hanging
 // receiver must not hold the subscribe call.
 func (s *Server) verifyCallback(ctx context.Context, sub store.WebhookSubscription, secret []byte) error {
+	// Per-host pacing (SEP-3415's SHOULD, issue #13) before the POST:
+	// a dry bucket waits within the caller's context, so the wire
+	// keeps its closed error vocabulary and the destination host sees
+	// at most one handshake per refill interval regardless of how many
+	// callers queue.
+	if host, uerr := url.Parse(sub.URL); uerr == nil && host.Hostname() != "" {
+		if werr := s.verifyHosts.take(ctx, host.Hostname()); werr != nil {
+			return werr
+		}
+	}
 	vctx, cancel := context.WithTimeout(ctx, verificationTimeout)
 	defer cancel()
 	err := delivery.VerifyCallback(vctx, s.deliveryClient, sub.URL, sub.ID, secret)

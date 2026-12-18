@@ -77,6 +77,14 @@ type Options struct {
 	// any honest client. Default 64; never below 3.
 	MaxPushStreams int64
 
+	// MaxWebhookSubscriptions caps webhook subscriptions per account
+	// (issue #13): each active row is a JetStream consumer, so an
+	// uncapped registry is a runaway resource on a shared instance. A
+	// runaway guard, not accounting — refreshes of existing keys are
+	// never refused, only first subscribes. Zero means unlimited.
+	// Default 64 (config: NOTIMUX_MAX_SUBSCRIPTIONS).
+	MaxWebhookSubscriptions int64
+
 	// ConformanceControls registers the events_conformance_* fixture
 	// tools the official SEP-3415 suite probes for (quota,
 	// subscribe_as, subscription_exists). Test/conformance instances
@@ -102,6 +110,9 @@ type Server struct {
 	deliveryClient *http.Client
 	// pushSlots counts live push streams per principal.
 	pushSlots *streamSlots
+	// verifyHosts paces verification POSTs per destination host
+	// (issue #13; SEP-3415's SHOULD).
+	verifyHosts *verifyHosts
 	// tokenRevoked, when set, replaces the store lookup. Tests inject a
 	// database error so a busy lookup does not drop a live stream.
 	tokenRevoked func(context.Context, string) (bool, error)
@@ -134,7 +145,7 @@ func New(opts Options) *Server {
 	if opts.MaxPushStreams < 3 {
 		opts.MaxPushStreams = 3
 	}
-	s := &Server{opts: opts, sdk: sdk, pushSlots: newStreamSlots()}
+	s := &Server{opts: opts, sdk: sdk, pushSlots: newStreamSlots(), verifyHosts: newVerifyHosts(verifyHostBurst, verifyHostRefill)}
 	s.registerTools()
 	s.registerEvents()
 	s.registerEventsStream()
@@ -162,6 +173,7 @@ func New(opts Options) *Server {
 			retry:   retry,
 			tick:    tick,
 			lastSeq: make(map[string]int64),
+			jobs:    make(chan deliveryJob),
 		}
 		s.registerEventsSubscribe()
 	}

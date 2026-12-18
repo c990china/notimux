@@ -23,6 +23,17 @@ The load-bearing properties; full detail lives in [ROADMAP.md](ROADMAP.md):
   address is the TCP peer. A client-supplied `X-Forwarded-For` is ignored
   unless that peer is in `NOTIMUX_TRUSTED_PROXIES`. Each ingest adapter
   owns its own sender-authentication and abuse model (ROADMAP §8).
+- **GitHub freshness (a property of GitHub's scheme, not a notimux
+  verifier gap):** the signature covers the body only —
+  `X-GitHub-Delivery` and `X-GitHub-Event` are not in the MAC. A
+  captured, valid delivery can therefore be replayed indefinitely by
+  changing or dropping the delivery id, and relabeled by changing the
+  event type. There is no timestamp, so there is no freshness bound
+  like Stripe's and Standard Webhooks' five minutes. Dedup on
+  `X-GitHub-Delivery` is not replay protection. Forging a *new*
+  delivery still requires the stream secret. Consumers that take
+  consequential actions should be idempotent on the payload's own
+  identity, not on the delivery id.
 - **Accounts:** bearer tokens are CSPRNG-generated, stored hashed
   (SHA-256), compared in constant time; registration can be gated with an
   invite code. Revoking a token rejects the next request, ends an open

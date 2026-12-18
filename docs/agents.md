@@ -43,6 +43,14 @@ The stream ID appears in every subscription argument; feeds live at
 - The catalog is static (`listChanged: false` forever): three types —
   `github.webhook`, `stripe.webhook`, `webhook.received` (the untyped
   view; requires only `stream`) — each supporting all three modes.
+- **GitHub deliveries carry no freshness guarantee.** The signature is
+  over the body only, so a captured valid delivery can be replayed
+  with a changed or dropped `X-GitHub-Delivery`, and relabeled via
+  `X-GitHub-Event` (both are outside the MAC, unlike Stripe and
+  Standard Webhooks' timestamped schemes). Treat `X-GitHub-Delivery`
+  as a dedup hint, not replay protection: if an event drives a real
+  action, be idempotent on the payload's own identity (a commit SHA,
+  an issue number), not on the delivery id.
 
 ## Poll
 

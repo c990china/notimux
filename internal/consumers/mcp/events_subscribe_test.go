@@ -576,6 +576,131 @@ func TestSubscribeStaleFirstHandshakeSparesActivatedRow(t *testing.T) {
 	})
 }
 
+// TestSubscribeStaleFirstUpsertLeavesActiveGrant pins the upsert race
+// issue #29 closes: two concurrent first subscribes on one identity key,
+// the cache-hit one activating first (a sibling's recent handshake
+// warmed the per-(principal, url) cache between the two calls' reads),
+// the cache-lapsed one's upsert landing second. The conflict clause
+// must keep the row active throughout — the engine skips pending rows,
+// so a demotion would pause delivery for the loser's handshake — and
+// the loser's FAILED handshake must leave both the row and the
+// winner's consumer intact.
+func TestSubscribeStaleFirstUpsertLeavesActiveGrant(t *testing.T) {
+	ctx := context.Background()
+	ts, st, log, queue, _ := newWebhookStack(t, true)
+
+	// Two gates: the first parks the lapsed call before its upsert
+	// (the lookup→upsert window), the second fails its handshake after
+	// the winner has delivered. Registered before rs.Close so a
+	// failed test can never hang cleanup; the select keeps the close
+	// idempotent.
+	seamRelease := make(chan struct{})
+	handshakeRelease := make(chan struct{})
+	closeOnce := func(ch chan struct{}) {
+		select {
+		case <-ch:
+		default:
+			close(ch)
+		}
+	}
+	t.Cleanup(func() { closeOnce(seamRelease); closeOnce(handshakeRelease) })
+
+	recv := &echoReceiver{stallFirstVerify: handshakeRelease}
+	rs := httptest.NewTLSServer(recv.handler())
+	t.Cleanup(rs.Close)
+
+	// The seam: the lapsed first subscribe parks between its lookup
+	// and its upsert. Nil in production; cleared before the test ends
+	// so a later test cannot inherit it.
+	atSeam := make(chan struct{})
+	testBeforeSubscribeUpsert = func() {
+		close(atSeam)
+		<-seamRelease
+	}
+	t.Cleanup(func() { testBeforeSubscribeUpsert = nil })
+
+	acct, streamID, token := streamWithSource(t, st, "github")
+	lapsed := subscribeClient(ctx, t, ts.URL, token)
+
+	// Call A: cache empty (a lapse is just an empty cache row), no
+	// row at its lookup — a first subscribe bound for pending. It
+	// parks at the seam, before the upsert.
+	done := make(chan error, 1)
+	go func() {
+		_, err := mcp.CallCustomMethod[*SubscribeEventsParams, *SubscribeEventsResult](
+			ctx, lapsed, eventsMethodSubscribe,
+			subscribeParams("github.webhook", streamID, rs.URL, testWhsec(t), nil))
+		done <- err
+	}()
+	select {
+	case <-atSeam:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the lapsed call never reached its upsert")
+	}
+
+	// The sibling's handshake, warmed while A is parked: the cache is
+	// per (principal, url), so C now reads a hit.
+	if err := st.MarkWebhookVerified(ctx, acct.ID, rs.URL, time.Now()); err != nil {
+		t.Fatalf("warm the verification cache: %v", err)
+	}
+
+	// Call C: same key, cache hit, lookup still misses — a first
+	// subscribe that activates in one write and provisions its
+	// consumer, with no handshake of its own.
+	saved := mustSubscribe(ctx, t, subscribeClient(ctx, t, ts.URL, token),
+		"github.webhook", streamID, rs.URL, testWhsec(t), nil)
+	if !queue.Exists(streamID, saved.ID) {
+		t.Fatal("consumer missing after the cache-hit activation")
+	}
+	row, rerr := st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL, "github.webhook", string(pollArgs(streamID)))
+	if rerr != nil {
+		t.Fatalf("row after the activation: %v", rerr)
+	}
+	if row.ID != saved.ID || row.Status != store.WebhookSubActive {
+		t.Fatalf("row after the activation = id %s status %s", row.ID, row.Status)
+	}
+
+	// A's pending upsert lands second, on the conflict. The row must
+	// stay active; A's handshake then parks on the receiver's gate.
+	close(seamRelease)
+	waitFor(t, 3*time.Second, "the lapsed call's handshake parked", func() bool {
+		return recv.handshakes() == 1
+	})
+	row, rerr = st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL, "github.webhook", string(pollArgs(streamID)))
+	if rerr != nil {
+		t.Fatalf("row after the stale upsert: %v", rerr)
+	}
+	if row.ID != saved.ID || row.Status != store.WebhookSubActive {
+		t.Fatalf("the stale upsert demoted the live grant: id %s status %s", row.ID, row.Status)
+	}
+
+	// Delivery must not pause for A's handshake — the engine skips
+	// pending rows, so a demotion here is the bug's user-visible face.
+	appendEnvelope(t, log, streamID, "evt_during_race", time.Now())
+	waitFor(t, 3*time.Second, "delivery during the loser's handshake", func() bool {
+		return recv.eventDeliveries() == 1
+	})
+
+	// A's handshake fails. Its cleanup keys on the row's status —
+	// active is not the failed call's to delete.
+	close(handshakeRelease)
+	err := <-done
+	var wire *jsonrpc.Error
+	if !errors.As(err, &wire) || wire.Code != -32027 {
+		t.Fatalf("lapsed call error = %v, want CallbackEndpointError", err)
+	}
+	row, rerr = st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL, "github.webhook", string(pollArgs(streamID)))
+	if rerr != nil {
+		t.Fatalf("the lapsed call's failed handshake deleted the live grant: %v", rerr)
+	}
+	if row.ID != saved.ID || row.Status != store.WebhookSubActive {
+		t.Fatalf("row after the failed handshake = id %s status %s", row.ID, row.Status)
+	}
+	if !queue.Exists(streamID, saved.ID) {
+		t.Fatal("the lapsed call's failed handshake removed the winner's consumer")
+	}
+}
+
 func TestSubscribeBlockedBySSRFGuard(t *testing.T) {
 	// The strict guard (no AllowPrivate): a loopback callback is
 	// refused at dial time — the production posture, proven against a

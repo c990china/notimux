@@ -9,9 +9,12 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"strings"
+	"syscall"
+	"time"
 )
 
 // Secret-at-rest encryption for adapter-owned ingestion configs
@@ -44,7 +47,9 @@ func WithSecretKey(key []byte) Option {
 }
 
 // WithSecretKeyFile loads the AES key from path, creating it (32 random
-// bytes, base64 text, 0600) on first use.
+// bytes, base64 text, 0600) on first use. The create is exclusive —
+// simultaneous first starts converge on one key — and a symlink at
+// path is refused, not followed.
 func WithSecretKeyFile(path string) Option {
 	return func(o *openOptions) error {
 		key, err := loadOrCreateKey(path)
@@ -56,14 +61,24 @@ func WithSecretKeyFile(path string) Option {
 	}
 }
 
+// keyFileLen is the exact size of a stored key file: base64 of 32
+// bytes (44 characters) plus a trailing newline.
+const keyFileLen = 45
+
+// loadOrCreateKey returns the 32-byte key stored at path, creating the
+// file on first use. Both the read and the create pass O_NOFOLLOW, so
+// a symlink planted at path is refused instead of followed; O_EXCL
+// makes the create atomic, so two simultaneous first starts converge
+// on the winner's key rather than clobbering each other. O_NOFOLLOW is
+// deliberately non-portable: it does not exist on GOOS=windows, which
+// is not a supported server target.
 func loadOrCreateKey(path string) ([]byte, error) {
-	b, err := os.ReadFile(path)
+	b, err := readStableKeyFile(path)
 	if err == nil {
-		key, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(string(b)))
-		if decErr != nil || len(key) != 32 {
-			return nil, fmt.Errorf("store: invalid key file %s: want base64 of 32 bytes", path)
-		}
-		return key, nil
+		return decodeKeyFile(path, b)
+	}
+	if errors.Is(err, syscall.ELOOP) {
+		return nil, fmt.Errorf("store: key file %s is a symlink", path)
 	}
 	if !errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("store: read key file: %w", err)
@@ -74,10 +89,85 @@ func loadOrCreateKey(path string) ([]byte, error) {
 		return nil, err
 	}
 	encoded := base64.StdEncoding.EncodeToString(key) + "\n"
-	if err := os.WriteFile(path, []byte(encoded), 0o600); err != nil {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		if errors.Is(err, fs.ErrExist) || errors.Is(err, syscall.ELOOP) {
+			// Lost the create race to another first start (or the
+			// name is a symlink — some platforms report that as
+			// EEXIST under O_EXCL). Never clobber: read what is
+			// actually there.
+			return keyFromRacedCreate(path)
+		}
+		return nil, fmt.Errorf("store: write key file: %w", err)
+	}
+	if _, err := f.Write([]byte(encoded)); err != nil {
+		_ = f.Close()
+		// The partial file stays: it is the operator-visible
+		// evidence, and the next start refuses it as garbage rather
+		// than silently replacing secrets.
+		return nil, fmt.Errorf("store: write key file: %w", err)
+	}
+	if err := f.Close(); err != nil {
 		return nil, fmt.Errorf("store: write key file: %w", err)
 	}
 	return key, nil
+}
+
+// decodeKeyFile turns key file bytes into the 32-byte key.
+func decodeKeyFile(path string, b []byte) ([]byte, error) {
+	key, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(string(b)))
+	if decErr != nil || len(key) != 32 {
+		return nil, fmt.Errorf("store: invalid key file %s: want base64 of 32 bytes", path)
+	}
+	return key, nil
+}
+
+// readKeyFile reads the key file without following a symlink at its
+// final component.
+func readKeyFile(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(f)
+}
+
+// readStableKeyFile reads the key file without following a symlink at
+// its final component. A file shorter than a full encoding is either
+// garbage or a concurrent creator mid-write (its exclusive create won,
+// its write has not landed yet) — the short view is retried briefly so
+// the mid-write case resolves, and garbage merely delays the refusal
+// by the window.
+func readStableKeyFile(path string) ([]byte, error) {
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for {
+		b, err := readKeyFile(path)
+		if err != nil {
+			return nil, err
+		}
+		if len(b) >= keyFileLen || !time.Now().Before(deadline) {
+			return b, nil
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// keyFromRacedCreate resolves a lost exclusive create: the file was
+// created between the read and the create, or the name is a symlink.
+// Read what is actually there — never clobber it.
+func keyFromRacedCreate(path string) ([]byte, error) {
+	b, err := readStableKeyFile(path)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("store: key file %s is a symlink", path)
+		}
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("store: key file %s was removed during startup; retry", path)
+		}
+		return nil, fmt.Errorf("store: read key file: %w", err)
+	}
+	return decodeKeyFile(path, b)
 }
 
 // newGCM builds the AEAD from a key.

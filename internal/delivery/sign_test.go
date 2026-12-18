@@ -148,13 +148,15 @@ func TestSignerSatisfiesInboundSWHVerifierMintedSecret(t *testing.T) {
 	}
 }
 
-// TestSignHeadersDistinctIdsDistinctSignatures: since SEP-3415 forbids
-// deriving the webhook-id from eventId, the per-attempt mint means each
-// redelivery signs different bytes under different ids — the receiver's
-// dedup key is the body's eventId, never the transport id. (The
-// engine-level duplicate-delivery chaos case lives in
-// internal/consumers/mcp/webhook_test.go, against the real receiver
-// harness.)
+// TestSignHeadersDistinctIdsDistinctSignatures: the webhook-id is part
+// of the signed bytes and is never derived from eventId (SEP-3415) —
+// distinct messages carry distinct CSPRNG ids, while #14 keeps ONE id
+// across a message's retries and restarts, so a receiver's dedup key is
+// the webhook-id and the body's eventId is the stable content key.
+// This pins the signer underneath both: different ids never collide
+// under one signature. (The engine-level reuse across retries and
+// restart lives in internal/consumers/mcp/webhook_test.go and
+// webhook_jets_test.go, against the real receiver harness.)
 func TestSignHeadersDistinctIdsDistinctSignatures(t *testing.T) {
 	_, secret := testSecret(t)
 	body := []byte(`{"n":1}`)

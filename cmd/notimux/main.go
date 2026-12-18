@@ -99,6 +99,7 @@ func serve(args []string) error {
 	feeds := fs.Bool("feeds", cfg.FeedsEnabled, "serve per-stream RSS feeds at /feeds/{id}.rss (default on)")
 	maxPushStreams := fs.Int64("max-push-streams", cfg.MaxPushStreams, "concurrent events/stream cap per principal — a runaway guard far above honest use (default 64, minimum 3)")
 	conformance := fs.Bool("conformance-controls", cfg.ConformanceControls, "register events_conformance_* fixture tools (conformance instances only, never production)")
+	conformanceOperators := fs.String("conformance-operators", cfg.ConformanceOperatorsRaw, "comma-separated account IDs allowed to call events_conformance_subscribe_as when conformance controls are on; empty refuses all (conformance instances only)")
 	trustedProxies := fs.String("trusted-proxies", cfg.TrustedProxiesRaw, "comma-separated CIDRs or IPs of reverse proxies allowed to set X-Forwarded-For; empty ignores the header")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -115,6 +116,10 @@ func serve(args []string) error {
 	cfg.FeedsEnabled = *feeds
 	cfg.MaxPushStreams = *maxPushStreams
 	cfg.ConformanceControls = *conformance
+	if *conformanceOperators != cfg.ConformanceOperatorsRaw {
+		cfg.ConformanceOperatorsRaw = *conformanceOperators
+		cfg.ConformanceOperators = config.ParseAccountIDs(*conformanceOperators)
+	}
 	if *trustedProxies != cfg.TrustedProxiesRaw {
 		parsed, err := peer.ParseList(*trustedProxies)
 		if err != nil {
@@ -214,16 +219,23 @@ func serve(args []string) error {
 	// (M5), and webhook-out (M6) — the bus IS the delivery queue
 	// (JetStream durable pull consumers, ROADMAP §4 seam note).
 	mcpSrv := notimuxmcp.New(notimuxmcp.Options{
-		Streams:             svc,
-		Store:               st,
-		Log:                 b,
-		Queue:               b,
-		Version:             version,
-		Logger:              log,
-		AdvertiseEvents:     true,
-		MaxPushStreams:      cfg.MaxPushStreams,
-		ConformanceControls: cfg.ConformanceControls,
+		Streams:              svc,
+		Store:                st,
+		Log:                  b,
+		Queue:                b,
+		Version:              version,
+		Logger:               log,
+		AdvertiseEvents:      true,
+		MaxPushStreams:       cfg.MaxPushStreams,
+		ConformanceControls:  cfg.ConformanceControls,
+		ConformanceOperators: cfg.ConformanceOperators,
 	})
+	// A conformance box that forgot the operator list should fail
+	// obviously at boot, not as a mysterious suite failure (#23).
+	if cfg.ConformanceControls && len(cfg.ConformanceOperators) == 0 {
+		log.Warn("conformance controls are on with no operator accounts; events_conformance_subscribe_as will refuse every caller",
+			"knob", "NOTIMUX_CONFORMANCE_OPERATORS")
+	}
 	// The webhook-out engine runs until shutdown: bounded in-process
 	// goroutine, stopped by the signal context with the server.
 	mcpSrv.StartDeliveryEngine(ctx)
@@ -260,6 +272,7 @@ func serve(args []string) error {
 		"open_registration", cfg.InviteCode == "",
 		"feeds", cfg.FeedsEnabled,
 		"conformance_controls", cfg.ConformanceControls,
+		"conformance_operators", len(cfg.ConformanceOperators),
 	)
 
 	select {

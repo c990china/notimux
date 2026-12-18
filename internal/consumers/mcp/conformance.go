@@ -16,7 +16,15 @@
 //     subscription — identity-only, deliberately
 //     lapsed so the engine suspends it (no delivery
 //     attempts, no termination; the row survives the
-//     run and GCs after the grace window);
+//     run and GCs after the grace window). Operator-
+//     only (#23): the caller's account ID must be in
+//     ConformanceOperators, else the tool refuses —
+//     the mint is not a capability of any authenticated
+//     account. quota and subscription_exists stay open
+//     to any caller; both are read-only, and the exists
+//     check resolves only fixture names — after a legit
+//     mint any caller can still read that fixture row,
+//     the accepted residual.
 //   - subscription_exists reports registry survival, which is how the
 //     cross-tenant row grades that one principal's
 //     unsubscribe cannot touch another's grant.
@@ -35,6 +43,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -83,8 +92,21 @@ func (s *Server) registerConformanceControls() {
 	type plainOut struct{}
 	mcp.AddTool(s.sdk, &mcp.Tool{
 		Name:        "events_conformance_subscribe_as",
-		Description: "Conformance fixture (NOT for production): creates a synthetic second tenant's subscription to the given event type and callback, and answers its id as text. The row is identity-only and deliberately lapsed — the delivery engine suspends it, so nothing is ever POSTed to the callback.",
+		Description: "Conformance fixture (NOT for production): creates a synthetic second tenant's subscription to the given event type and callback, and answers its id as text. The row is identity-only and deliberately lapsed — the delivery engine suspends it, so nothing is ever POSTed to the callback. Restricted to operator accounts (NOTIMUX_CONFORMANCE_OPERATORS); any other caller is refused.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in subscribeAsIn) (*mcp.CallToolResult, plainOut, error) {
+		// Operator-only mint (#23): the middleware authenticates every
+		// caller, but the fixture account bypasses the invite gate and
+		// the account ceiling — privileges no ordinary account has — so
+		// the caller must be an account the operator nominated at boot.
+		// An empty list refuses everyone: fail closed.
+		caller, err := s.principal(ctx, req.Extra)
+		if err != nil {
+			return nil, plainOut{}, err
+		}
+		if !slices.Contains(s.opts.ConformanceOperators, caller.ID) {
+			return nil, plainOut{}, errors.New(
+				"events_conformance_subscribe_as is restricted to operator accounts; set NOTIMUX_CONFORMANCE_OPERATORS")
+		}
 		if in.Principal == "" {
 			return nil, plainOut{}, errors.New("principal is required")
 		}

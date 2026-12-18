@@ -104,6 +104,10 @@ func setup(args []string) {
 	if token == "" {
 		fatal("register returned no token: %v", agent)
 	}
+	agentID, _ := agent["agent_id"].(string)
+	if agentID == "" {
+		fatal("register returned no agent_id: %v", agent)
+	}
 	stream := post("/v1/streams", map[string]string{"name": "conformance stream", "source": "github"}, token)
 	inner, _ := stream["stream"].(map[string]any)
 	streamID, _ := inner["stream_id"].(string)
@@ -112,8 +116,13 @@ func setup(args []string) {
 		fatal("stream create incomplete: %v", stream)
 	}
 
-	// Shell-evaluable output.
-	fmt.Printf("TOKEN=%q\nSTREAM=%q\nSECRET=%q\n", token, streamID, secret)
+	// Shell-evaluable output. AGENT_ID rides along for the harness's
+	// operator allowlist (#23): run.sh restarts the throwaway server
+	// with it in NOTIMUX_CONFORMANCE_OPERATORS, so the suite's fixture
+	// rows grade against a control that still works. The harness's own
+	// throwaway account is the only new operator; a real server needs
+	// an explicit id at boot.
+	fmt.Printf("TOKEN=%q\nSTREAM=%q\nSECRET=%q\nAGENT_ID=%q\n", token, streamID, secret, agentID)
 }
 
 // --- proxy -----------------------------------------------------------------

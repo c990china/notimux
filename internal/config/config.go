@@ -90,6 +90,16 @@ type Config struct {
 	// is ignored and the limiter sees the TCP peer.
 	TrustedProxiesRaw string
 	TrustedProxies    []netip.Prefix
+
+	// ConformanceOperatorsRaw is the comma-separated account-ID list
+	// as configured. ConformanceOperators is that list parsed: the
+	// accounts allowed to call events_conformance_subscribe_as while
+	// ConformanceControls is on. Empty refuses every caller — the
+	// fixture mint is operator-only (#23), so the tool cannot stand in
+	// for the invite gate and the account ceiling. IDs, not names:
+	// names are not unique; IDs are exact.
+	ConformanceOperatorsRaw string
+	ConformanceOperators    []string
 }
 
 // FromEnv loads configuration from NOTIMUX_* environment variables,
@@ -139,27 +149,30 @@ func FromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("config: NOTIMUX_TRUSTED_PROXIES: %w", err)
 	}
+	operatorsRaw := env("CONFORMANCE_OPERATORS", "")
 
 	c := Config{
-		Addr:                env("ADDR", ":8080"),
-		BaseURL:             strings.TrimRight(env("BASE_URL", "http://localhost:8080"), "/"),
-		DBPath:              env("DB", "notimux.db"),
-		NATSURL:             env("NATS_URL", ""),
-		JSDir:               env("JSDIR", "jetstream"),
-		InviteCode:          env("INVITE_CODE", ""),
-		MaxBodyBytes:        maxBodyBytes,
-		RetentionAge:        time.Duration(retentionDays*24) * time.Hour,
-		RetentionMaxBytes:   retentionMaxMB << 20,
-		JSMaxStoreBytes:     jsMaxStoreMB << 20,
-		MaxStreams:          maxStreams,
-		SecretKey:           env("SECRET_KEY", ""),
-		SecretKeyFile:       env("SECRET_KEY_FILE", env("DB", "notimux.db")+".key"),
-		FeedsEnabled:        feedsEnabled,
-		MaxPushStreams:      maxPushStreams,
-		ConformanceControls: conformanceControls,
-		MaxAccounts:         maxAccounts,
-		TrustedProxiesRaw:   trustedRaw,
-		TrustedProxies:      trusted,
+		Addr:                    env("ADDR", ":8080"),
+		BaseURL:                 strings.TrimRight(env("BASE_URL", "http://localhost:8080"), "/"),
+		DBPath:                  env("DB", "notimux.db"),
+		NATSURL:                 env("NATS_URL", ""),
+		JSDir:                   env("JSDIR", "jetstream"),
+		InviteCode:              env("INVITE_CODE", ""),
+		MaxBodyBytes:            maxBodyBytes,
+		RetentionAge:            time.Duration(retentionDays*24) * time.Hour,
+		RetentionMaxBytes:       retentionMaxMB << 20,
+		JSMaxStoreBytes:         jsMaxStoreMB << 20,
+		MaxStreams:              maxStreams,
+		SecretKey:               env("SECRET_KEY", ""),
+		SecretKeyFile:           env("SECRET_KEY_FILE", env("DB", "notimux.db")+".key"),
+		FeedsEnabled:            feedsEnabled,
+		MaxPushStreams:          maxPushStreams,
+		ConformanceControls:     conformanceControls,
+		MaxAccounts:             maxAccounts,
+		TrustedProxiesRaw:       trustedRaw,
+		TrustedProxies:          trusted,
+		ConformanceOperatorsRaw: operatorsRaw,
+		ConformanceOperators:    ParseAccountIDs(operatorsRaw),
 	}
 
 	if maxBodyBytes <= 0 {
@@ -213,4 +226,19 @@ func envBool(key string, def bool) (bool, error) {
 		return false, fmt.Errorf("config: NOTIMUX_%s: %w", key, err)
 	}
 	return b, nil
+}
+
+// ParseAccountIDs splits a comma-separated account-ID list the way
+// NOTIMUX_CONFORMANCE_OPERATORS is configured: whitespace around
+// entries is trimmed and empty entries are dropped. No other
+// validation — an unknown ID simply never matches a caller, and the
+// boot log covers the forgot-the-knob case.
+func ParseAccountIDs(raw string) []string {
+	var ids []string
+	for _, v := range strings.Split(raw, ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			ids = append(ids, v)
+		}
+	}
+	return ids
 }

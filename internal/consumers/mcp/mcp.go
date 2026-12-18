@@ -82,6 +82,14 @@ type Options struct {
 	// subscribe_as, subscription_exists). Test/conformance instances
 	// only — never enable in production.
 	ConformanceControls bool
+
+	// ConformanceOperators is the allowlist behind
+	// events_conformance_subscribe_as: the account IDs allowed to
+	// mint fixture accounts while ConformanceControls is on. Empty
+	// refuses every caller (#23) — the mint is operator-only, not a
+	// capability of any authenticated account. Account IDs, not
+	// names: names are not unique, IDs are exact.
+	ConformanceOperators []string
 }
 
 // Server is notimux's MCP server.

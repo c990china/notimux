@@ -83,13 +83,10 @@ receipt; recreate the stream, then the automation.
   plus `X-MCP-Subscription-Id`) — **verify signatures; trust nothing
   unsigned**.
 - **Dedup.** notimux mints a `webhook-id` per delivered message and
-  reuses it across that message's retries while the process stays up.
-  It is not stable across restart ([#14](https://github.com/typographtech/notimux/issues/14)).
+  reuses it across that message's retries, including after a restart.
   The spec wants receivers to dedupe on `webhook-id`, and forbids
-  deriving that id from `eventId`. Until #14 is fixed, a receiver that
-  only dedupes on `webhook-id` will treat a restart as new messages.
-  The body's `eventId` is the stable key the code actually gives you.
-  At-least-once means you will see repeats.
+  deriving that id from `eventId`. At-least-once means you will see
+  repeats; the body's `eventId` remains the stable content key.
 - The response is `{id, refreshBefore, cursor, truncated,
   deliveryStatus}`: **`refreshBefore` is the authoritative grant** —
   schedule your refresh loop from it, before it lapses. TTL values

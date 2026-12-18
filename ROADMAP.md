@@ -293,10 +293,11 @@ reference for ambiguous corners.
   `whsec_`**, verification handshake before activation, delivery-time SSRF/IP
   validation with no redirects, `https`-only, retry/backoff via JetStream
   durable consumers, `deliveryStatus`, `gap`/`terminated` envelopes). The
-  `webhook-id` is minted per delivered message and **MUST NOT be derived
-  from `eventId`** (SEP-3415) — `eventId` is upstream-controlled, so it
-  can never become notimux's message identity; receivers dedup
-  at-least-once redeliveries by the `eventId` every event body carries.
+  `webhook-id` is minted per delivered message, reused across retries
+  and restarts, and **MUST NOT be derived from `eventId`** (SEP-3415) —
+  `eventId` is upstream-controlled, so it can never become notimux's
+  message identity. Receivers dedup redeliveries by `webhook-id`; the
+  `eventId` every event body carries is the stable content key.
   **Wire contract, corrected against the official conformance suite
   (2026-12-08, sep-3415.yaml at b08e4f9d; supersedes the M6-guessed
   names):** subscribe params are `{name, arguments, delivery:{mode,
@@ -540,7 +541,7 @@ are sealed at rest, as above.
    backup = copy 2 files                      consumers, no cross-talk)
    (JetStream dir + .db)                webhook-out: spreads via shared durable
                                               consumers; at-least-once, dedupe
-                                              by eventId (spec-conformant)
+                                              by webhook-id (spec-conformant)
 ```
 
 Config via env/flags: `NOTIMUX_ADDR`, `NOTIMUX_BASE_URL`, `NOTIMUX_DB`

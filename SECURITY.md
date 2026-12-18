@@ -56,13 +56,14 @@ The load-bearing properties; full detail lives in [ROADMAP.md](ROADMAP.md):
   and re-seal on their next write. The SaaS path can bind the same
   mechanism to a KMS.
 - **Key lifecycle (current, honest):** there is no rotation mechanism
-  yet — one key decrypts every ingestion config. The versioned `enc1:`
-  storage prefix exists so a future scheme (`enc2` + re-seal on read)
-  can land without a migration; that plus KMS binding is the pre-SaaS
-  plan. A lost key makes stored HMAC secrets unrecoverable by design —
-  re-provision each stream's credential with `rotate_secret` (or
-  `set_stream_secret` for provider-generated secrets), which never
-  needs the old bytes.
+  yet — one key decrypts every ingestion config. `enc1:` blobs predate
+  row binding. `enc2:` binds each blob to its row as AES-GCM additional
+  authenticated data (the stream id, or the subscription id), and
+  legacy `enc1:` blobs re-seal in place on read, so no migration is
+  needed. KMS binding is the pre-SaaS plan. A lost key makes stored
+  HMAC secrets unrecoverable by design — re-provision each stream's
+  credential with `rotate_secret` (or `set_stream_secret` for
+  provider-generated secrets), which never needs the old bytes.
 - **The core is content-blind by design** (ROADMAP §2), which keeps the
   blast radius of any payload-borne attack small: notimux stores bytes and
   relays them; interpretation happens in consumers.
@@ -74,10 +75,12 @@ The load-bearing properties; full detail lives in [ROADMAP.md](ROADMAP.md):
   subscription, identity-only and deliberately lapsed so the delivery
   engine suspends it — nothing is ever POSTed), and
   `subscription_exists` (read-only registry lookup). `subscribe_as`
-  can mint a fixture account outside the invite code and
-  `NOTIMUX_MAX_ACCOUNTS` ([#23](https://github.com/typographtech/notimux/issues/23)).
-  The startup log shows the profile's state. A production instance
-  should leave it off.
+  mints only when the caller's account id is listed in
+  `NOTIMUX_CONFORMANCE_OPERATORS`; the empty default refuses everyone,
+  and that operator path still mints outside the invite code and the
+  account ceiling, so the suite can create its second tenant. A
+  stranger can still read a minted fixture row. The startup log shows
+  the profile's state. A production instance should leave it off.
 
 ## Deployment notes
 

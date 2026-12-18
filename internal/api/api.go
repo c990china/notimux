@@ -115,21 +115,45 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The global ceiling: store-enforced, so it holds even if the
-	// process-local rate limiter is bypassed or multiple replicas run
-	// (ROADMAP §7, the friends-VPS review 2026-12-08).
+	// The global ceiling: enforced by the store insert itself, so it
+	// holds even when the process-local rate limiter is bypassed (the
+	// friends-VPS review 2026-12-08). It bounds one database file, not a
+	// fleet — a store-backed limiter is the multi-replica work (#1).
+	// The count ahead of the insert is the fast path, and it fails
+	// closed: a store that cannot be counted is refused rather than
+	// treated as under the ceiling.
+	var acct core.Account
 	if s.cfg.MaxAccounts > 0 {
-		if n, err := s.store.CountAccounts(r.Context()); err == nil && n >= s.cfg.MaxAccounts {
+		n, err := s.store.CountAccounts(r.Context())
+		if err != nil {
+			s.log.Error("account ceiling count failed", "err", err)
+			writeError(w, http.StatusServiceUnavailable, "registration unavailable")
+			return
+		}
+		if n >= s.cfg.MaxAccounts {
 			s.log.Warn("account ceiling reached", "count", n, "max", s.cfg.MaxAccounts)
 			writeError(w, http.StatusTooManyRequests, "account limit reached; contact the operator")
 			return
 		}
-	}
-
-	acct, err := s.store.CreateAccount(r.Context(), req.Name)
-	if err != nil {
-		s.serverError(w, r, err)
-		return
+		acct, err = s.store.CreateAccountIfBelow(r.Context(), req.Name, s.cfg.MaxAccounts)
+		if err != nil {
+			if errors.Is(err, store.ErrAccountLimit) {
+				// The pre-check passed but the insert lost the race to
+				// the ceiling. Same answer as the pre-check: 429.
+				s.log.Warn("account ceiling reached", "max", s.cfg.MaxAccounts)
+				writeError(w, http.StatusTooManyRequests, "account limit reached; contact the operator")
+				return
+			}
+			s.serverError(w, r, err)
+			return
+		}
+	} else {
+		var err error
+		acct, err = s.store.CreateAccount(r.Context(), req.Name)
+		if err != nil {
+			s.serverError(w, r, err)
+			return
+		}
 	}
 	tok, plaintext, err := s.store.CreateToken(r.Context(), acct.ID, "default")
 	if err != nil {

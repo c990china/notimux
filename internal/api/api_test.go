@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,15 @@ import (
 )
 
 func newTestServer(t *testing.T, invite string) http.Handler {
+	t.Helper()
+	h, _ := newTestServerStore(t, config.Config{InviteCode: invite})
+	return h
+}
+
+// newTestServerStore builds a test server with caller-controlled config
+// and returns its store, so tests can break the store on purpose (the
+// count-failure fixtures close it before registering).
+func newTestServerStore(t *testing.T, cfg config.Config) (http.Handler, *store.Store) {
 	t.Helper()
 	ctx := context.Background()
 	st, err := store.OpenSQLite(ctx, filepath.Join(t.TempDir(), "test.db"))
@@ -37,8 +47,8 @@ func newTestServer(t *testing.T, invite string) http.Handler {
 		MaxPerAccount: 20,
 		Logger:        slog.New(slog.DiscardHandler),
 	})
-	srv := New(config.Config{InviteCode: invite}, st, svc, slog.New(slog.DiscardHandler))
-	return srv.Handler()
+	srv := New(cfg, st, svc, slog.New(slog.DiscardHandler))
+	return srv.Handler(), st
 }
 
 // register creates an account and returns its status, decoded body, and
@@ -177,6 +187,60 @@ func TestRegisterRateLimit(t *testing.T) {
 	}
 	if code, _, _ := register(t, h, "bot", ""); code != http.StatusTooManyRequests {
 		t.Fatalf("4th register: status = %d, want 429", code)
+	}
+}
+
+func TestRegisterAccountCeiling(t *testing.T) {
+	h, _ := newTestServerStore(t, config.Config{MaxAccounts: 2})
+
+	for i := 0; i < 2; i++ {
+		if code, _, token := register(t, h, fmt.Sprintf("a%d", i), ""); code != http.StatusCreated || token == "" {
+			t.Fatalf("register %d: status %d, token %q", i, code, token)
+		}
+	}
+	code, body, token := register(t, h, "third", "")
+	if code != http.StatusTooManyRequests {
+		t.Fatalf("register beyond ceiling: status %d, want 429", code)
+	}
+	if token != "" {
+		t.Fatal("register beyond ceiling must not mint a token")
+	}
+	if msg, _ := body["error"].(string); !strings.Contains(msg, "account limit") {
+		t.Fatalf("body: %v", body)
+	}
+}
+
+// TestRegisterCeilingCountFailsClosed breaks the store with a ceiling
+// configured: a count that errors must refuse registration (503), never
+// treat the failure as under the ceiling.
+func TestRegisterCeilingCountFailsClosed(t *testing.T) {
+	h, st := newTestServerStore(t, config.Config{MaxAccounts: 2})
+	if err := st.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	code, body, token := register(t, h, "late", "")
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("count failure under a ceiling: status %d, want 503", code)
+	}
+	if token != "" {
+		t.Fatal("a failed count must not mint a token")
+	}
+	if msg, _ := body["error"].(string); msg != "registration unavailable" {
+		t.Fatalf("body must not leak the driver error: %v", body)
+	}
+}
+
+// TestRegisterUnlimitedCountFailureStays500: without a ceiling the count
+// is never made, so a broken store is an ordinary internal error.
+func TestRegisterUnlimitedCountFailureStays500(t *testing.T) {
+	h, st := newTestServerStore(t, config.Config{})
+	if err := st.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	if code, _, _ := register(t, h, "late", ""); code != http.StatusInternalServerError {
+		t.Fatalf("store failure without a ceiling: status %d, want 500", code)
 	}
 }
 

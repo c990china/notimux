@@ -16,6 +16,10 @@ import (
 // difference).
 var ErrNotFound = errors.New("store: not found")
 
+// ErrAccountLimit reports that the global account ceiling
+// (NOTIMUX_MAX_ACCOUNTS) refused the insert.
+var ErrAccountLimit = errors.New("store: account limit reached")
+
 // CreateAccount inserts a new account with the given name and returns it.
 func (s *Store) CreateAccount(ctx context.Context, name string) (core.Account, error) {
 	id, err := auth.NewID("acct")
@@ -153,4 +157,31 @@ func (s *Store) CountAccounts(ctx context.Context) (int64, error) {
 		return 0, fmt.Errorf("store: count accounts: %w", err)
 	}
 	return n, nil
+}
+
+// CreateAccountIfBelow inserts a new account only while the total stays
+// under max, deciding in the same statement (execConditional holds the
+// write lock across the count). Two registrations that pass an earlier
+// check together cannot overshoot the ceiling: one inserts, the other
+// gets ErrAccountLimit. Callers gate on max > 0 first — under max 0 the
+// condition is always false and every insert is refused.
+func (s *Store) CreateAccountIfBelow(ctx context.Context, name string, max int64) (core.Account, error) {
+	id, err := auth.NewID("acct")
+	if err != nil {
+		return core.Account{}, err
+	}
+	now := time.Now().UTC()
+	n, err := s.execConditional(ctx,
+		`INSERT INTO accounts (id, name, created_at)
+		 SELECT ?, ?, ?
+		 WHERE (SELECT COUNT(*) FROM accounts) < ?`,
+		id, name, formatTime(now), max,
+	)
+	if err != nil {
+		return core.Account{}, err
+	}
+	if n == 0 {
+		return core.Account{}, ErrAccountLimit
+	}
+	return core.Account{ID: id, Name: name, CreatedAt: now}, nil
 }

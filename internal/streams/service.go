@@ -150,7 +150,10 @@ func (s *Service) Create(ctx context.Context, owner core.Account, name, source s
 	}
 
 	// The per-account cap (ROADMAP.md §7) — the account-level bound on
-	// disk use, alongside the per-stream and global store ceilings.
+	// disk use, alongside the per-stream and global store ceilings. The
+	// count fails closed (the caller refuses on error), and the insert
+	// below is the enforcement: it decides under the store's write lock,
+	// so two creates that pass this check together cannot overshoot.
 	count, err := s.opts.Store.CountStreamsByOwner(ctx, owner.ID)
 	if err != nil {
 		return Created{}, err
@@ -160,8 +163,13 @@ func (s *Service) Create(ctx context.Context, owner core.Account, name, source s
 			ErrLimit, s.opts.MaxPerAccount)
 	}
 
-	st, err := s.opts.Store.CreateStream(ctx, owner.ID, name, source)
+	st, err := s.opts.Store.CreateStreamIfBelow(ctx, owner.ID, name, source, s.opts.MaxPerAccount)
 	if err != nil {
+		if errors.Is(err, store.ErrStreamLimit) {
+			// Lost the race to the cap after the pre-check passed.
+			return Created{}, fmt.Errorf("%w: max %d streams per account",
+				ErrLimit, s.opts.MaxPerAccount)
+		}
 		return Created{}, err
 	}
 	result, err := adapter.Configure(ctx, ingest.ConfigureRequest{

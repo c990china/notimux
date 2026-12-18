@@ -65,10 +65,17 @@ func TestAllowedIPTable(t *testing.T) {
 		"0.0.0.0", "0.1.2.3", "10.1.2.3", "100.64.0.1", "127.0.0.1",
 		"169.254.169.254", // the cloud-metadata classic
 		"172.16.0.1", "172.31.255.255", "192.0.0.8", "192.0.2.1",
+		"192.88.99.1", // deprecated 6to4 relay anycast
 		"192.168.1.1", "198.18.0.1", "198.19.255.255", "198.51.100.7",
 		"203.0.113.9", "224.0.0.1", "240.0.0.1", "255.255.255.255",
 		// IPv6 specials.
 		"::", "::1", "100::", "2001:db8::1", "2002:0102:0304::1",
+		"2001::1",    // Teredo
+		"2001:2::1",  // benchmarking
+		"2001:10::1", // deprecated ORCHID
+		"2001:20::1", // ORCHIDv2
+		"3fff::1",    // documentation (RFC 9637)
+		"fec0::1",    // deprecated site-local
 		"fc00::1", "fd12:3456::1", "fe80::1", "ff02::1",
 		// Embedding edge cases.
 		"::ffff:127.0.0.1",         // IPv4-mapped loopback
@@ -76,6 +83,8 @@ func TestAllowedIPTable(t *testing.T) {
 		"64:ff9b::127.0.0.1",       // NAT64-wrapped loopback
 		"64:ff9b::169.254.169.254", // NAT64-wrapped metadata
 		"64:ff9b:1::127.0.0.1",     // local-use NAT64
+		"::ffff:192.88.99.1",       // IPv4-mapped 6to4 anycast
+		"64:ff9b::192.88.99.1",     // NAT64-wrapped 6to4 anycast
 	}
 	for _, s := range allowed {
 		ip := netip.MustParseAddr(s)

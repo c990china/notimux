@@ -186,6 +186,7 @@ var blockedV4 = []netip.Prefix{
 	mustPrefix("172.16.0.0/12"),   // private (RFC 1918)
 	mustPrefix("192.0.0.0/24"),    // IETF protocol assignments
 	mustPrefix("192.0.2.0/24"),    // TEST-NET-1
+	mustPrefix("192.88.99.0/24"),  // deprecated 6to4 relay anycast (RFC 7526)
 	mustPrefix("192.168.0.0/16"),  // private (RFC 1918)
 	mustPrefix("198.18.0.0/15"),   // benchmarking (RFC 2544)
 	mustPrefix("198.51.100.0/24"), // TEST-NET-2
@@ -199,10 +200,16 @@ var blockedV6 = []netip.Prefix{
 	mustPrefix("::1/128"),        // loopback
 	mustPrefix("64:ff9b:1::/48"), // local-use NAT64
 	mustPrefix("100::/64"),       // discard-only
+	mustPrefix("2001::/32"),      // Teredo (RFC 4380)
+	mustPrefix("2001:2::/48"),    // benchmarking (RFC 5180)
+	mustPrefix("2001:10::/28"),   // deprecated ORCHID (RFC 4843)
+	mustPrefix("2001:20::/28"),   // ORCHIDv2 (RFC 7343)
 	mustPrefix("2001:db8::/32"),  // documentation
 	mustPrefix("2002::/16"),      // 6to4 — embedded IPv4 is untrustworthy; refuse wholesale
+	mustPrefix("3fff::/20"),      // documentation (RFC 9637)
 	mustPrefix("fc00::/7"),       // unique local
 	mustPrefix("fe80::/10"),      // link-local
+	mustPrefix("fec0::/10"),      // deprecated site-local (RFC 3879)
 	mustPrefix("ff00::/8"),       // multicast
 }
 

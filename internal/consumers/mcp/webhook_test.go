@@ -765,6 +765,14 @@ func TestWebhookBodyCursorIsTheWatermark(t *testing.T) {
 	if seq := cursorOf("evt_n1"); seq != 0 {
 		t.Fatalf("N+1's cursor = seq %d, want 0 — the watermark behind N, not N+1's own position", seq)
 	}
+	// The pool posts one batch concurrently (#13): N's failed first
+	// attempt can arrive after N+1's success — wait for it before
+	// reading its cursor. The count is a floor, not equality: N fails
+	// once and retries, so both attempts can land before the first
+	// poll reads the map.
+	waitFor(t, 5*time.Second, "N's failed first attempt recorded", func() bool {
+		return recv.attemptsFor("evt_n") >= 1
+	})
 	if seq := cursorOf("evt_n"); seq != 0 {
 		t.Fatalf("N's cursor = seq %d, want 0 — its own attempt never settles itself", seq)
 	}

@@ -695,10 +695,17 @@ func (s *Server) unsubscribe(ctx context.Context, params *UnsubscribeEventsParam
 	}
 
 	// Same-key resolution, eager cleanup: the queue goes away with the
-	// row, in the order that cannot strand a consumer.
+	// row, in the order that cannot strand a consumer. Only a resolved
+	// key miss is the spec's NotFound; any other lookup failure is an
+	// internal store error and must say so — #13's CI flake lied
+	// here, a transient SQLITE_BUSY surfacing as NotFound on a live
+	// row.
 	sub, err := s.opts.Store.DeleteWebhookSubscriptionByKey(ctx, owner.ID, params.Delivery.URL, et.Name, canon)
 	if err != nil {
-		return nil, errNotFoundSubscription()
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, errNotFoundSubscription()
+		}
+		return nil, errInternal("subscription store unavailable")
 	}
 	if err := s.opts.Queue.Remove(ctx, sub.StreamID, sub.ID); err != nil {
 		return nil, errInternal("delivery queue unavailable")

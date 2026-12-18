@@ -52,20 +52,32 @@ func OpenSQLite(ctx context.Context, path string, opts ...Option) (*Store, error
 		}
 	}
 
-	db, err := sql.Open("sqlite", "file:"+path)
+	// The per-connection pragmas ride the DSN: modernc's shorthand
+	// keys are validated up front and applied on every new pooled
+	// connection — busy_timeout first, by the driver's own documented
+	// order — so a racing writer waits behind the write lock instead
+	// of surfacing instant SQLITE_BUSY. Arming only one connection
+	// (the old one-shot Exec loop) was the #13 CI flake's root: the
+	// delivery POST pool made store writes concurrent (msg-id ensures,
+	// delivery marks, the pass's reclaim sweep), and a write landing
+	// on an unarmed connection failed a key resolution outright.
+	// journal_mode deliberately does NOT ride the DSN: it is a
+	// database property, and the driver re-runs every DSN pragma on
+	// each lazily-opened connection — re-asserting a mode change while
+	// other connections hold transactions stalls on the write lock
+	// (the driver's own docs note mode-changing params "might
+	// otherwise unexpectedly fail with SQLITE_BUSY"). It is set once,
+	// below, on an idle database.
+	dsn := "file:" + path + "?_busy_timeout=5000&_foreign_keys=1&_synchronous=NORMAL"
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("store: open %s: %w", path, err)
 	}
-	for _, pragma := range []string{
-		"PRAGMA journal_mode=WAL",
-		"PRAGMA busy_timeout=5000",
-		"PRAGMA foreign_keys=ON",
-		"PRAGMA synchronous=NORMAL",
-	} {
-		if _, err := db.ExecContext(ctx, pragma); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("store: %s: %w", pragma, err)
-		}
+	// WAL is persistent once set; the eager exec arms fresh databases
+	// and doubles as the open's fail-fast probe.
+	if _, err := db.ExecContext(ctx, "PRAGMA journal_mode=WAL"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("store: journal_mode=WAL: %w", err)
 	}
 
 	st := &Store{db: db, logger: slog.Default()}

@@ -200,6 +200,7 @@ var blockedV6 = []netip.Prefix{
 	mustPrefix("::1/128"),        // loopback
 	mustPrefix("64:ff9b:1::/48"), // local-use NAT64
 	mustPrefix("100::/64"),       // discard-only
+	mustPrefix("100:0:0:1::/64"), // dummy prefix (RFC 9780) — disjoint from 100::/64
 	mustPrefix("2001::/32"),      // Teredo (RFC 4380)
 	mustPrefix("2001:2::/48"),    // benchmarking (RFC 5180)
 	mustPrefix("2001:10::/28"),   // deprecated ORCHID (RFC 4843)
@@ -207,6 +208,7 @@ var blockedV6 = []netip.Prefix{
 	mustPrefix("2001:db8::/32"),  // documentation
 	mustPrefix("2002::/16"),      // 6to4 — embedded IPv4 is untrustworthy; refuse wholesale
 	mustPrefix("3fff::/20"),      // documentation (RFC 9637)
+	mustPrefix("5f00::/16"),      // SRv6 SIDs (RFC 9602)
 	mustPrefix("fc00::/7"),       // unique local
 	mustPrefix("fe80::/10"),      // link-local
 	mustPrefix("fec0::/10"),      // deprecated site-local (RFC 3879)

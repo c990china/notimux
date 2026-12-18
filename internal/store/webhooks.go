@@ -20,9 +20,11 @@ import (
 // Subscription lifecycle states. Verification runs inside the
 // events/subscribe call: only a FIRST subscribe is pending, and only
 // while its handshake is in flight — a refresh of an existing grant
-// verifies first and never demotes the row. Anything pending longer
-// than the handshake window is a crash leftover, swept by the engine
-// pass.
+// verifies first and never demotes the row. A stale first subscribe
+// whose upsert lands after a sibling activated the same key cannot
+// demote it either (the upsert's conflict clause refuses active →
+// pending). Anything pending longer than the handshake window is a
+// crash leftover, swept by the engine pass.
 const (
 	WebhookSubPending = "pending"
 	WebhookSubActive  = "active"
@@ -60,8 +62,14 @@ type WebhookSubscription struct {
 // UpsertWebhookSubscription idempotently creates or refreshes the
 // subscription keyed on (owner, url, event_name, arguments): a conflict
 // keeps the existing row's id, delivery status, created_at, and
-// created_by_token, and takes the caller's secret, status, and expiry.
-// A refresh does not adopt the grant. When the secret changes, the
+// created_by_token, and takes the caller's secret and expiry. A pending
+// write never demotes an active row (issue #29): a stale first
+// subscribe's upsert can land after a sibling cache-hit call activated
+// the same key — pending rows are invisible to the engine, so one
+// assignment would pause a live grant for the loser's handshake, and
+// its failure would delete it. The CASE guards status only; the
+// caller's secret and expiry still take effect. A refresh does not
+// adopt the grant. When the secret changes, the
 // replaced one moves into prev_secret with a grace window (SEP-3415
 // rotation: in-flight deliveries verify under either). Rotation
 // detection compares the deterministic secret_fingerprint, never the
@@ -105,7 +113,11 @@ func (s *Store) UpsertWebhookSubscription(ctx context.Context, sub *WebhookSubsc
 		ON CONFLICT(owner_account, url, event_name, arguments) DO UPDATE SET
 			secret     = excluded.secret,
 			secret_fingerprint = excluded.secret_fingerprint,
-			status     = excluded.status,
+			status     = CASE
+				WHEN webhook_subscriptions.status = 'active'
+				     AND excluded.status = 'pending'
+				THEN webhook_subscriptions.status
+				ELSE excluded.status END,
 			expires_at = excluded.expires_at,
 			updated_at = excluded.updated_at,
 			prev_secret = CASE

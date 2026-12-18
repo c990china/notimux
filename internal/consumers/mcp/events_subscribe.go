@@ -79,6 +79,14 @@ const (
 	verificationTimeout  = 10 * time.Second
 )
 
+// testBeforeSubscribeUpsert, when set, parks a lapsed first subscribe
+// between its identity-key lookup and the upsert — the microseconds-wide
+// window (issue #29) nothing awaits, so no sleep can order it. Only the
+// !verified && !refresh path runs it: a cache-hit activation is the
+// sibling racing through. Nil in production; tests clear it in
+// t.Cleanup.
+var testBeforeSubscribeUpsert func()
+
 // SubscribeDelivery is the webhook target and credential, nested under
 // `delivery` per the spec: mode, the https callback URL, and the
 // client-supplied whsec_ signing secret.
@@ -403,6 +411,13 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 		}
 	}
 
+	// The row read back here is the surviving one when this call's
+	// upsert lost the race to a sibling's activation: the conflict
+	// clause kept its active status, and the failure cleanup below
+	// keys on that status.
+	if !verified && !refresh && testBeforeSubscribeUpsert != nil {
+		testBeforeSubscribeUpsert()
+	}
 	if err := s.opts.Store.UpsertWebhookSubscription(ctx, &sub, secretRotationGrace); err != nil {
 		if errors.Is(err, store.ErrCreatorRevoked) {
 			return nil, errForbidden("access revoked")

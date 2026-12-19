@@ -48,7 +48,18 @@ type HandlerOptions struct {
 	// TrustedProxies are the reverse proxies allowed to set
 	// X-Forwarded-For. Empty means the header is ignored.
 	TrustedProxies []netip.Prefix
+	// BodyReadTimeout bounds how long the body may take to arrive
+	// (issue #20): MaxBytesReader caps bytes, not time, and a trickled
+	// body would otherwise hold this goroutine for as long as the
+	// client keeps the connection open. Zero means the default.
+	BodyReadTimeout time.Duration
 }
+
+// defaultBodyReadTimeout bounds a body read when the operator sets
+// none. Headers alone get ReadHeaderTimeout (10s); a full 1 MiB body
+// needs only ~35 KB/s to land in 30s, and real webhook bodies are
+// kilobytes — slower than this is broken or hostile (#20).
+const defaultBodyReadTimeout = 30 * time.Second
 
 // Handler serves POST /hooks/{stream_id}.
 type Handler struct {
@@ -75,6 +86,15 @@ func NewHandler(opts HandlerOptions) *Handler {
 	return h
 }
 
+// ServeHTTP dispatches behind the surface-wide body read deadline
+// (#20). Armed at entry and never cleared by us: net/http zeroes the
+// conn deadline itself once a request body is drained — at EOF it
+// starts the background read, which clears the deadline; bodyless
+// requests clear it immediately — and the post-handler drain of an
+// unread body inherits the armed deadline. That drain is what finally
+// releases the goroutine a trickle is squatting, including on the
+// early-return paths (unknown stream, rate limits) that never reach
+// the handler's own read.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// A browser load of a credential-bearing URL (a ?token= delivery
 	// URL pasted or linked) must not leak it onward as Referer
@@ -83,6 +103,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// This helps the browser leak only — it does not scrub a fronting
 	// proxy's access log.
 	w.Header().Set("Referrer-Policy", "no-referrer")
+	deadline := h.opts.BodyReadTimeout
+	if deadline <= 0 {
+		deadline = defaultBodyReadTimeout
+	}
+	if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(deadline)); err != nil {
+		// Nothing wraps w on this surface, so this is unreachable in
+		// practice; degrade to the size cap alone rather than refuse.
+		h.opts.Logger.Warn("body read deadline unavailable", "err", err)
+	}
 	h.mux.ServeHTTP(w, r)
 }
 
@@ -115,9 +144,19 @@ func (h *Handler) handleDelivery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The surface entry armed the read deadline (#20); this read is
+	// what it bounds.
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, h.opts.MaxBodyBytes))
 	if err != nil {
-		writeIngestError(w, http.StatusRequestEntityTooLarge, "body too large")
+		var max *http.MaxBytesError
+		if errors.As(err, &max) {
+			writeIngestError(w, http.StatusRequestEntityTooLarge, "body too large")
+			return
+		}
+		// The deadline cut a trickle mid-read, or the client hung up:
+		// the size cap is not what stopped it, so this is not the
+		// oversize answer.
+		writeIngestError(w, http.StatusBadRequest, "body read failed")
 		return
 	}
 

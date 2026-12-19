@@ -530,6 +530,13 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 		if errors.Is(err, store.ErrCreatorRevoked) {
 			return nil, errForbidden("access revoked")
 		}
+		// The row vanished under the write and the creator is live
+		// (#41): a sweep of a lapsed row this write re-created, or a
+		// concurrent unsubscribe — the grant is gone, and the client
+		// resubscribes on a now-clean key. Never "access revoked".
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, errNotFoundSubscription()
+		}
 		return nil, errInternal("subscription store unavailable")
 	}
 

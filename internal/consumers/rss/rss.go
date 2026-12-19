@@ -48,6 +48,11 @@ const (
 	defaultMaxItems   = 50
 	defaultTTLMinutes = 15
 
+	// defaultBodyReadTimeout bounds a request body read when the
+	// operator sets none (#20) — same value and rationale as the
+	// ingest and REST surfaces.
+	defaultBodyReadTimeout = 30 * time.Second
+
 	feedPathPrefix = "/feeds/"
 	feedSuffix     = ".rss"
 
@@ -68,10 +73,20 @@ type Options struct {
 	MaxItems int
 	// TTLMinutes is the channel's <ttl> hint to readers. Default 15.
 	TTLMinutes int
+	// BodyReadTimeout bounds how long a request body may take to
+	// arrive (issue #20): the feed never reads a body, so a trickled
+	// one would otherwise squat net/http's post-handler drain — the
+	// same availability hole as /hooks and /v1, closed the same way.
+	// Zero means the default.
+	BodyReadTimeout time.Duration
 }
 
 // Handler serves per-stream RSS 2.0 feeds at /feeds/{streamID}.rss
-// (the suffix is optional — some readers strip extensions).
+// (the suffix is optional — some readers strip extensions), behind
+// the body read deadline (#20) — armed at entry and never cleared by
+// us: net/http zeroes the conn deadline once a body drains, while the
+// drain of a body this handler never reads inherits the armed
+// deadline, releasing the goroutine a trickled request is squatting.
 func Handler(opts Options) http.Handler {
 	if opts.Log == nil {
 		panic("rss: Options.Log is required")
@@ -84,7 +99,14 @@ func Handler(opts Options) http.Handler {
 	if ttl <= 0 {
 		ttl = defaultTTLMinutes
 	}
+	deadline := opts.BodyReadTimeout
+	if deadline <= 0 {
+		deadline = defaultBodyReadTimeout
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Unreachable in practice (nothing wraps w here); degrade to
+		// the pre-deadline behavior rather than refuse.
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(deadline))
 		serve(w, r, opts.Log, maxItems, ttl)
 	})
 }

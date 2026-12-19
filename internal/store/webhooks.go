@@ -63,6 +63,13 @@ type WebhookSubscription struct {
 	CreatedByToken string
 }
 
+// testAfterUpsertWrite, when set, parks UpsertWebhookSubscription
+// between its write and its identity-key read-back — the microseconds
+// window (issue #41) a concurrent sweeper, unsubscribe, or revoke
+// cascade lives in, too narrow for any sleep to order. Nil in
+// production; tests must clear it.
+var testAfterUpsertWrite func()
+
 // UpsertWebhookSubscription idempotently creates or refreshes the
 // subscription keyed on (owner, url, event_name, arguments): a conflict
 // keeps the existing row's id, delivery status, created_at, and
@@ -84,8 +91,14 @@ type WebhookSubscription struct {
 // secret (an RPC retry, a plain refresh) as another rotation and wiped
 // prev_secret mid-grace (issue #10). A grant whose creator is already
 // revoked is not extended — ErrCreatorRevoked, and the dead row is
-// removed so the identity key is free for a later subscribe. The stored
-// row is read back into sub so the caller sees the surviving identity.
+// removed so the identity key is free for a later subscribe. A row
+// that vanishes between the write and the read-back is not
+// blanket-reported as a revoke (#41): the creator is re-checked —
+// revoked means revoked; anything else (the lapsed sweep taking a row
+// this write re-lapsed, a concurrent unsubscribe or admin delete)
+// answers ErrNotFound, and the caller can resubscribe on a clean key.
+// The stored row is read back into sub so the caller sees the
+// surviving identity.
 // The secret is sealed bound to sub.ID (issue #24), so an upsert whose
 // id differs from the surviving row's id fails at that read-back
 // instead of silently discarding the caller's id — production callers
@@ -152,11 +165,30 @@ func (s *Store) UpsertWebhookSubscription(ctx context.Context, sub *WebhookSubsc
 	); err != nil {
 		return fmt.Errorf("store: upsert webhook subscription: %w", err)
 	}
+	if testAfterUpsertWrite != nil {
+		testAfterUpsertWrite()
+	}
 	row, err := s.GetWebhookSubscriptionByKey(ctx, sub.OwnerAccount, sub.URL, sub.EventName, sub.Arguments)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
-			// Revoke deleted the row between the write and the read.
-			return ErrCreatorRevoked
+			// The row vanished between the write and the read-back
+			// (#41). The lapsed sweep's delete is conditional, but a
+			// row this write left lapsed can still be swept here, and
+			// a concurrent unsubscribe or admin delete can take any
+			// row. A sweep and a revoke are different facts: re-check
+			// the creator — revoked means revoked; anything else is
+			// the row simply being gone, and the caller gets the
+			// miss, never a false "access revoked".
+			if sub.CreatedByToken != "" {
+				revoked, rerr := s.TokenRevoked(ctx, sub.CreatedByToken)
+				if rerr != nil {
+					return rerr
+				}
+				if revoked {
+					return ErrCreatorRevoked
+				}
+			}
+			return ErrNotFound
 		}
 		return err
 	}
@@ -324,6 +356,34 @@ func (s *Store) DeleteWebhookSubscriptionIfPending(ctx context.Context, id strin
 	)
 	if err != nil {
 		return fmt.Errorf("store: delete pending webhook subscription: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// DeleteWebhookSubscriptionIfLapsed removes a subscription by id only
+// while its lease is still past the given cutoff — the expiry sweep's
+// one-statement guard (issue #41), the lesson the pending sweep
+// already learned: a refresh that rewrote the row with a future expiry
+// between a stale selection and this delete makes the WHERE miss under
+// the write lock, so a reactivated grant cannot lose its row to the
+// sweep. The cutoff is the caller's now-minus-grace; the grace itself
+// stays with the engine. ErrNotFound when the id is gone or the row is
+// live again — the sweep treats both as "not mine to take" and leaves
+// the queue state alone. expires_at is RFC3339Nano text compared
+// lexicographically, the same comparison the stale-pending sweep
+// makes on updated_at: a mis-order only occurs when one fraction is a
+// digit-prefix of the other, always in the keep direction — the row
+// sweeps a pass later, nothing against a 24h grace.
+func (s *Store) DeleteWebhookSubscriptionIfLapsed(ctx context.Context, id string, cutoff time.Time) error {
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM webhook_subscriptions WHERE id = ? AND expires_at <= ?`,
+		id, formatTime(cutoff),
+	)
+	if err != nil {
+		return fmt.Errorf("store: delete lapsed webhook subscription: %w", err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound

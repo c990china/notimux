@@ -1,10 +1,15 @@
 package ingest
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -35,6 +40,10 @@ func testHandler(t *testing.T, maxBody int64) (*httptest.Server, *store.Store, *
 		Log:          log,
 		Registry:     NewRegistry(GitHubAdapter{}, StripeAdapter{}, SWHAdapter{}, GenericAdapter{}),
 		MaxBodyBytes: maxBody,
+		// The recorder-based tests cannot set conn deadlines, so the
+		// handler's degrade-to-size-cap Warn would fire on every one of
+		// them; keep their output clean.
+		Logger: slog.New(slog.DiscardHandler),
 	})
 	ts := httptest.NewServer(h)
 	t.Cleanup(ts.Close)
@@ -206,6 +215,74 @@ func TestHandlerBodyCap(t *testing.T) {
 
 	if w := post(t, ts, "/hooks/"+streamID, nil, strings.Repeat("x", 65)); w.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversize body: status %d", w.Code)
+	}
+}
+
+// TestHandlerTrickledBodyCutOff pins #20: MaxBytesReader caps bytes,
+// not time — a client that sends headers and then trickles a partial
+// body would otherwise hold the handler's goroutine indefinitely. The
+// body read deadline cuts it: the answer is a 400 (not the oversize
+// 413), and nothing reaches the log.
+func TestHandlerTrickledBodyCutOff(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(ctx, t.TempDir()+"/trickle.db")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	log := logtest.NewMem()
+	h := NewHandler(HandlerOptions{
+		Store:           st,
+		Log:             log,
+		Registry:        NewRegistry(GitHubAdapter{}, StripeAdapter{}, SWHAdapter{}, GenericAdapter{}),
+		MaxBodyBytes:    1 << 20,
+		BodyReadTimeout: 150 * time.Millisecond,
+		Logger:          slog.New(slog.DiscardHandler),
+	})
+	ts := httptest.NewServer(h)
+	t.Cleanup(ts.Close)
+
+	streamID, _ := makeStream(t, st, "generic")
+
+	// Headers promising 1024 bytes, then a few and silence: the body
+	// never finishes.
+	conn, err := net.DialTimeout("tcp", ts.Listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	req := "POST /hooks/" + streamID + " HTTP/1.1\r\n" +
+		"Host: hooks\r\n" +
+		"Content-Type: application/json\r\n" +
+		"Content-Length: 1024\r\n\r\n" +
+		`{"partial`
+	if _, err := conn.Write([]byte(req)); err != nil {
+		t.Fatalf("write headers: %v", err)
+	}
+
+	// The cut must land inside the bound: the 400 arrives and the
+	// server closes the connection (the body was never drained).
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("read deadline: %v", err)
+	}
+	resp, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("the trickle was never cut: %v", err)
+	}
+	if !strings.Contains(string(resp), "400 Bad Request") {
+		t.Fatalf("cut answer = %q, want the 400 (not the oversize 413)", resp)
+	}
+
+	// The read never finished, so nothing was verified or appended.
+	ids, err := log.Streams(ctx)
+	if err != nil {
+		t.Fatalf("streams: %v", err)
+	}
+	if len(ids) != 0 {
+		t.Fatalf("a cut trickle appended: %v", ids)
 	}
 }
 
@@ -454,4 +531,67 @@ func githubSecret(t *testing.T, st *store.Store, streamID string) string {
 	var cfg githubConfig
 	_ = json.Unmarshal(cfgRaw, &cfg)
 	return cfg.Secret
+}
+
+// TestHandlerKeepAliveSurvivesTheDeadline pins the never-clear
+// contract's other half: when the handler answers without reading the
+// body (unknown stream), net/http's post-handler drain consumes it to
+// EOF and clears the deadline there — so the connection survives an
+// idle gap past the deadline and serves the next request.
+func TestHandlerKeepAliveSurvivesTheDeadline(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(ctx, t.TempDir()+"/keepalive.db")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	h := NewHandler(HandlerOptions{
+		Store:           st,
+		Log:             logtest.NewMem(),
+		Registry:        NewRegistry(GitHubAdapter{}, StripeAdapter{}, SWHAdapter{}, GenericAdapter{}),
+		MaxBodyBytes:    1 << 20,
+		BodyReadTimeout: 150 * time.Millisecond,
+		Logger:          slog.New(slog.DiscardHandler),
+	})
+	ts := httptest.NewServer(h)
+	t.Cleanup(ts.Close)
+
+	conn, err := net.DialTimeout("tcp", ts.Listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	br := bufio.NewReader(conn)
+	body := `{"hi":true}`
+	req := "POST /hooks/strm_nope HTTP/1.1\r\n" +
+		"Host: hooks\r\n" +
+		"Content-Type: application/json\r\n" +
+		"Content-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body
+
+	post := func(tag string) {
+		t.Helper()
+		if _, err := conn.Write([]byte(req)); err != nil {
+			t.Fatalf("%s: write: %v", tag, err)
+		}
+		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("%s: a stale deadline killed the keep-alive: %v", tag, err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("%s: status %d", tag, resp.StatusCode)
+		}
+	}
+
+	// The handler 404s without reading; the drain consumes the body to
+	// EOF and clears the deadline in doing so.
+	post("first POST")
+	// Idle past the deadline: a stale one would have failed the
+	// background read in the gap and closed the connection.
+	time.Sleep(250 * time.Millisecond)
+	post("second POST on the same conn")
 }

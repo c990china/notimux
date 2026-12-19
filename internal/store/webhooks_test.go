@@ -919,3 +919,106 @@ func TestCountWebhookSubscriptionsCountsPending(t *testing.T) {
 		t.Fatalf("count = %d, %v; want 2 — a pending row is a consumer about to exist", n, err)
 	}
 }
+
+// TestDeleteWebhookSubscriptionIfLapsed pins the expiry sweep's
+// one-statement guard (#41): the delete takes only a row still lapsed
+// past the cutoff — a refresh that rewrote the expiry to the future
+// between a stale selection and this delete makes the WHERE miss under
+// the write lock, so the reactivated grant keeps its row.
+func TestDeleteWebhookSubscriptionIfLapsed(t *testing.T) {
+	ctx := context.Background()
+	st := testStore(t)
+	acct, err := st.CreateAccount(ctx, "lapse-owner")
+	if err != nil {
+		t.Fatalf("account: %v", err)
+	}
+	now := time.Now()
+	cutoff := now.Add(-24 * time.Hour)
+
+	lapsed := newWebhookRow(acct.ID, "sub_lapse_old", WebhookSubActive, now, now)
+	lapsed.ExpiresAt = now.Add(-25 * time.Hour)
+	if err := st.UpsertWebhookSubscription(ctx, &lapsed, time.Hour); err != nil {
+		t.Fatalf("upsert lapsed: %v", err)
+	}
+	// Lapsed past the cutoff: deleted.
+	if err := st.DeleteWebhookSubscriptionIfLapsed(ctx, lapsed.ID, cutoff); err != nil {
+		t.Fatalf("lapsed delete: %v", err)
+	}
+	// Gone: ErrNotFound — not the caller's to take twice.
+	if err := st.DeleteWebhookSubscriptionIfLapsed(ctx, lapsed.ID, cutoff); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("delete of a missing row = %v, want ErrNotFound", err)
+	}
+
+	// The refresh-won row: a future expiry makes the delete refuse.
+	fresh := newWebhookRow(acct.ID, "sub_lapse_live", WebhookSubActive, now, now)
+	fresh.ExpiresAt = now.Add(time.Hour)
+	if err := st.UpsertWebhookSubscription(ctx, &fresh, time.Hour); err != nil {
+		t.Fatalf("upsert fresh: %v", err)
+	}
+	if err := st.DeleteWebhookSubscriptionIfLapsed(ctx, fresh.ID, cutoff); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("refreshed row deleted by the lapsed sweep: %v", err)
+	}
+	if _, err := st.GetWebhookSubscription(ctx, fresh.ID); err != nil {
+		t.Fatalf("refreshed row lost: %v", err)
+	}
+}
+
+// TestUpsertReadbackDistinguishesSweepFromRevoke pins the read-back
+// miss (#41): a row vanishing between the upsert's write and its
+// identity-key read is not blanket-reported as a revoke. The hook is
+// the only way to order that microseconds window — no sleep can.
+func TestUpsertReadbackDistinguishesSweepFromRevoke(t *testing.T) {
+	ctx := context.Background()
+	st := testStore(t)
+	acct, err := st.CreateAccount(ctx, "readback-owner")
+	if err != nil {
+		t.Fatalf("account: %v", err)
+	}
+	tok, _, err := st.CreateToken(ctx, acct.ID, "readback")
+	if err != nil {
+		t.Fatalf("token: %v", err)
+	}
+	mk := func(id string) WebhookSubscription {
+		now := time.Now()
+		return WebhookSubscription{
+			ID:             id,
+			OwnerAccount:   acct.ID,
+			StreamID:       "strm_" + id,
+			URL:            "https://cb.example.com/" + id,
+			EventName:      "github.webhook",
+			Arguments:      `{"stream":"strm_` + id + `"}`,
+			Secret:         "whsec_readbacktest",
+			Status:         WebhookSubActive,
+			ExpiresAt:      now.Add(time.Hour),
+			CreatedAt:      now,
+			UpdatedAt:      now,
+			CreatedByToken: tok.ID,
+		}
+	}
+	orig := testAfterUpsertWrite
+	t.Cleanup(func() { testAfterUpsertWrite = orig })
+
+	// The sweeper's action: the row deleted under the write, the
+	// creator live. Not a revoke — the miss answers ErrNotFound.
+	testAfterUpsertWrite = func() {
+		_ = st.DeleteWebhookSubscription(ctx, "sub_readback_a")
+	}
+	subA := mk("sub_readback_a")
+	err = st.UpsertWebhookSubscription(ctx, &subA, time.Hour)
+	testAfterUpsertWrite = nil
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("swept-under-write upsert = %v, want ErrNotFound — a sweep is not a revoke", err)
+	}
+
+	// A revoke in the same window: the cascade deletes the row and
+	// flips the token — revoked means revoked.
+	testAfterUpsertWrite = func() {
+		_, _ = st.RevokeToken(ctx, acct.ID, tok.ID)
+	}
+	subB := mk("sub_readback_b")
+	err = st.UpsertWebhookSubscription(ctx, &subB, time.Hour)
+	testAfterUpsertWrite = nil
+	if !errors.Is(err, ErrCreatorRevoked) {
+		t.Fatalf("revoked-under-write upsert = %v, want ErrCreatorRevoked", err)
+	}
+}

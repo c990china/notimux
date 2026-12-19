@@ -946,10 +946,39 @@ func (b brokenWatermark) Watermark(context.Context, string, string) (int64, erro
 // TestWebhookExpiredGrantLifecycle pins the SEP-3415 lease semantics:
 // an expired grant is SUSPENDED (pending intact, refresh reactivates)
 // and only swept once the lease is 24h lapsed. Expiry is not
-// revocation — no terminated envelope either way.
+// revocation — no terminated envelope either way. The engine is
+// PARKED: passes are driven explicitly, the direct-call shape, so
+// seeding an already-sweepable row cannot race its own upsert
+// read-back (#41's test window — a live 5ms engine could sweep the
+// ancient row between the write and the read-back and surface
+// ErrCreatorRevoked). The sweep's own selection-to-delete race is
+// pinned at the store, where the conditional delete re-checks the
+// lease under the write lock.
 func TestWebhookExpiredGrantLifecycle(t *testing.T) {
 	ctx := context.Background()
-	_, st, _, _, _ := newWebhookStack(t, true)
+
+	st, err := store.OpenSQLite(ctx, t.TempDir()+"/test.db")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	log := logtest.NewMem()
+	queue := memtest.New(log)
+	srv := New(Options{
+		Store:               st,
+		Log:                 log,
+		Queue:               queue,
+		Version:             "test",
+		Logger:              noopLogger(),
+		WebhookAllowPrivate: true,
+		WebhookTLS:          &tls.Config{InsecureSkipVerify: true},
+	})
+	if srv.engine == nil {
+		t.Fatal("engine not built")
+	}
 
 	recv := newDeliveryReceiver()
 	rs := httptest.NewTLSServer(recv)
@@ -957,13 +986,13 @@ func TestWebhookExpiredGrantLifecycle(t *testing.T) {
 
 	acct, streamID, _ := streamWithSource(t, st, "github")
 	now := time.Now()
-	upsert := func(id string, expiresAt time.Time) {
+	seed := func(id, path string, expiresAt time.Time) {
 		t.Helper()
 		sub := store.WebhookSubscription{
 			ID:           id,
 			OwnerAccount: acct.ID,
 			StreamID:     streamID,
-			URL:          rs.URL,
+			URL:          rs.URL + path,
 			EventName:    "github.webhook",
 			Arguments:    string(pollArgs(streamID)),
 			Secret:       testWhsec(t),
@@ -973,25 +1002,45 @@ func TestWebhookExpiredGrantLifecycle(t *testing.T) {
 			UpdatedAt:    now,
 		}
 		if err := st.UpsertWebhookSubscription(ctx, &sub, time.Hour); err != nil {
-			t.Fatalf("upsert %s: %v", id, err)
+			t.Fatalf("seed %s: %v", id, err)
 		}
 	}
-
-	// Lapsed an hour ago: suspended, retained — a refresh can still
-	// reactivate it.
-	upsert("sub_lapsed", now.Add(-time.Hour))
-	time.Sleep(150 * time.Millisecond)
-	if _, err := st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL, "github.webhook", string(pollArgs(streamID))); err != nil {
-		t.Fatalf("lapsed grant was swept within the grace window: %v", err)
+	rowByURL := func(path string) error {
+		_, err := st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL+path, "github.webhook", string(pollArgs(streamID)))
+		return err
 	}
 
-	// Lapsed beyond the grace window: swept.
-	old := now.Add(-25 * time.Hour)
-	upsert("sub_ancient", old)
-	waitFor(t, 2*time.Second, "the long-lapsed grant swept", func() bool {
-		_, err := st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL+"/ancient", "github.webhook", string(pollArgs(streamID)))
-		return errors.Is(err, store.ErrNotFound)
-	})
+	// Distinct identity keys so each case stands alone. Lapsed an
+	// hour ago: suspended, retained. Lapsed beyond the grace window:
+	// swept.
+	seed("sub_lapsed", "/lapsed", now.Add(-time.Hour))
+	seed("sub_ancient", "/ancient", now.Add(-25*time.Hour))
+	if err := rowByURL("/lapsed"); err != nil {
+		t.Fatalf("lapsed grant missing before any pass: %v", err)
+	}
+	if err := rowByURL("/ancient"); err != nil {
+		t.Fatalf("ancient grant missing before any pass: %v", err)
+	}
+
+	srv.engine.pass(ctx)
+
+	if err := rowByURL("/lapsed"); err != nil {
+		t.Fatalf("lapsed grant was swept within the grace window: %v", err)
+	}
+	if err := rowByURL("/ancient"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("long-lapsed grant survived its sweep: %v", err)
+	}
+
+	// The refresh-won outcome (#41): the ancient key re-upserted with
+	// a FUTURE expiry — exactly the row a stale selection would have
+	// torn down under the old unconditional delete — survives the
+	// pass, both the selection and the conditional delete refusing it.
+	seed("sub_ancient", "/ancient", now.Add(time.Hour))
+	srv.engine.pass(ctx)
+	if err := rowByURL("/ancient"); err != nil {
+		t.Fatalf("refreshed grant lost to the expiry sweep: %v", err)
+	}
+
 	// Expiry is not revocation: no terminated envelope, either case.
 	if posts := recv.envelopePosts("terminated"); len(posts) != 0 {
 		t.Fatalf("expiry emitted %d terminated envelopes", len(posts))

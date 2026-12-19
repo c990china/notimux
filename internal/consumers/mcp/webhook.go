@@ -189,8 +189,9 @@ type deliveryQueue interface {
 // StartDeliveryEngine runs the webhook-out engine until ctx is
 // cancelled. No-op when webhook delivery is disabled (Options.Queue
 // nil) — the caller (main) may start it unconditionally. Shutdown
-// does not drain in-flight deliveries (M6 review note): a pass
-// interrupted mid-batch leaves its dues neither acked nor naked, and
+// does not drain in-flight deliveries (M6 review note; the POST pool,
+// #13, widened the window to the workers): a pass or pool worker
+// interrupted mid-POST leaves its dues neither acked nor naked, and
 // the broker's AckWait redelivers them after restart — a hard kill
 // behaves identically, and at-least-once holds either way.
 func (s *Server) StartDeliveryEngine(ctx context.Context) {
@@ -298,12 +299,26 @@ func (e *webhookEngine) pass(ctx context.Context) {
 		// An expired grant is a lapsed lease, not deletion (SEP-3415):
 		// suspended — the client missed its refreshBefore, a refresh
 		// reactivates with pending intact — and GC'd only once the
-		// lease is this far lapsed.
+		// lease is this far lapsed. The delete is conditional, the
+		// lesson the pending sweep already learned (#41): a refresh
+		// can rewrite this row with a future expiry between the
+		// list's selection and the delete — one statement re-checks
+		// the lease under the write lock, and the reactivated grant
+		// survives. On the miss the queue state stays: a consumer
+		// stranded against a deleted row is the leak teardown's
+		// comment already prices; a consumer removed from a live
+		// grant is the bug.
 		if !sub.ExpiresAt.After(now) {
 			if now.After(sub.ExpiresAt.Add(expiryGrace)) {
-				e.teardown(ctx, sub)
-				e.s.opts.Logger.Info("webhook subscription expired and swept",
-					"subscription_id", sub.ID, "stream_id", sub.StreamID)
+				if derr := e.s.opts.Store.DeleteWebhookSubscriptionIfLapsed(ctx, sub.ID, now.Add(-expiryGrace)); derr == nil {
+					_ = e.queue.Remove(ctx, sub.StreamID, sub.ID)
+					delete(e.lastSeq, sub.ID)
+					e.s.opts.Logger.Info("webhook subscription expired and swept",
+						"subscription_id", sub.ID, "stream_id", sub.StreamID)
+				} else {
+					e.s.opts.Logger.Info("lapsed grant refreshed mid-sweep",
+						"subscription_id", sub.ID, "stream_id", sub.StreamID)
+				}
 			}
 			continue
 		}

@@ -42,6 +42,7 @@ steps over REST (`POST /v1/agents`, `POST /v1/streams`).
 | `NOTIMUX_MAX_STREAMS` | — | 20 | streams per account |
 | `NOTIMUX_MAX_ACCOUNTS` | — | unlimited | global account-creation ceiling (store-enforced) |
 | `NOTIMUX_MAX_PUSH_STREAMS` | — | 64 | concurrent push streams per account per event type — a runaway guard, not a quota (floor 3) |
+| `NOTIMUX_MAX_SUBSCRIPTIONS` | `--max-subscriptions` | 64 | webhook subscriptions per account — a runaway guard; refreshes never refused, 0 = unlimited |
 | `NOTIMUX_FEEDS_ENABLED` | `--feeds` | on | per-stream RSS feeds; false removes the surface entirely |
 | `NOTIMUX_CONFORMANCE_CONTROLS` | `--conformance-controls` | off | fixture tools for the SEP-3415 conformance suite; test instances only |
 | `NOTIMUX_TRUSTED_PROXIES` | `--trusted-proxies` | empty | CIDRs or IPs of reverse proxies allowed to set `X-Forwarded-For`. Empty ignores the header; the limiter then sees the TCP peer |

@@ -450,6 +450,16 @@ written before that attribution have no creator and are not deleted;
   (`NOTIMUX_CONFORMANCE_CONTROLS`, default off, test instances only)
   registers the `events_conformance_*` fixture tools the suite
   probes for.
+- Webhook subscriptions (M6): per-account cap (default 64,
+  `NOTIMUX_MAX_SUBSCRIPTIONS`, 0 = unlimited) → `ResourceExhausted`
+  (`-32025`) with `data.limit: "subscriptions"`. First subscribes only —
+  a refresh of an existing key is never refused, so an over-cap instance
+  keeps working. The count includes pending rows, so a burst of
+  concurrent first subscribes cannot overshoot inside one handshake
+  window; check-then-act still admits a runaway-guard overshoot of one.
+  Delivery POSTs run on a fixed worker pool, so one stalled callback
+  cannot block every subscription's deliveries, and verification POSTs
+  are paced per destination host (SEP-3415's SHOULD).
 - Ingest (M3): per-IP (20 req/s, burst 100) and per-stream (10 req/s,
   burst 50) rate limits; body ≤ 1 MiB (`NOTIMUX_MAX_BODY_BYTES`);
   `Meta` ≤ 16 keys / 1 KiB total.

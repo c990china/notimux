@@ -99,3 +99,11 @@ Public instances should terminate TLS in front of notimux (caddy/nginx) and
 should not expose the embedded NATS port. Self-hosted instances on private
 networks can run plain HTTP to their reverse proxy, but webhook-out delivery
 requires `https` callbacks regardless.
+
+Reverse proxies log the request target by default, so a generic stream whose
+owner opted into the `?token=` transport (`set_stream_secret` with
+`allow_query_token`) puts its token on disk in that access log. Prefer the
+`Authorization: Bearer` header form — it is the default, and the query form is
+off unless explicitly armed. notimux answers the ingest route with
+`Referrer-Policy: no-referrer`, which stops the browser `Referer` leak but
+does not scrub proxy access logs.

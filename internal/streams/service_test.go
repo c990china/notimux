@@ -286,3 +286,55 @@ func TestStripeSetSecretFlow(t *testing.T) {
 		t.Fatalf("secret and flag together: want ErrInvalid, got %v", err)
 	}
 }
+
+// TestGenericQueryTokenOptIn pins issue #19 at the service seam: the
+// tri-state flag crosses both faces' shared path here — an explicit
+// value never combines with accept_unauthenticated, an arm lands in the
+// stored config, a plain secret change preserves it (the anti-trap: a
+// config rebuilt from the request alone would silently turn the
+// transport back off), and only an explicit false disarms it.
+func TestGenericQueryTokenOptIn(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _ := testService(t, 20)
+	owner := account(t, st, "query-owner")
+
+	created, err := svc.Create(ctx, owner, "catch-all", "generic")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	yes, no := true, false
+	if err := svc.SetSecret(ctx, owner, created.Stream.ID, SetSecretRequest{AcceptUnauthenticated: true, AllowQueryToken: &yes}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("flag and accept_unauthenticated together: want ErrInvalid, got %v", err)
+	}
+	if err := svc.SetSecret(ctx, owner, created.Stream.ID, SetSecretRequest{Secret: "tok-q", AllowQueryToken: &yes}); err != nil {
+		t.Fatalf("arm: %v", err)
+	}
+	status := func() map[string]any {
+		t.Helper()
+		raw, err := st.GetIngestConfig(ctx, created.Stream.ID)
+		if err != nil {
+			t.Fatalf("config: %v", err)
+		}
+		m, err := ingest.GenericAdapter{}.Status(raw)
+		if err != nil {
+			t.Fatalf("status: %v", err)
+		}
+		return m
+	}
+	if got := status(); got["query_token"] != true {
+		t.Fatalf("arm did not land: %v", got)
+	}
+	if err := svc.SetSecret(ctx, owner, created.Stream.ID, SetSecretRequest{Secret: "tok-q2"}); err != nil {
+		t.Fatalf("plain secret change on an armed stream: %v", err)
+	}
+	if got := status(); got["query_token"] != true {
+		t.Fatalf("a plain secret change disarmed the query transport: %v", got)
+	}
+	if err := svc.SetSecret(ctx, owner, created.Stream.ID, SetSecretRequest{Secret: "tok-h", AllowQueryToken: &no}); err != nil {
+		t.Fatalf("disarm: %v", err)
+	}
+	if got := status(); got["query_token"] != false {
+		t.Fatalf("explicit false did not disarm: %v", got)
+	}
+}

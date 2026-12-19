@@ -464,6 +464,24 @@ func TestStreamRoutesParity(t *testing.T) {
 		t.Fatalf("secret and flag: status = %d body %s", w.Code, w.Body.String())
 	}
 
+	// The query-transport opt-in (issue #19) crosses the REST face in
+	// both directions — arm and explicit disarm, visible through the
+	// status read. (The plain-change-preserve rule and the
+	// flag/accept_unauthenticated rejection are pinned at the service
+	// seam, whose budget this long test shares.)
+	if w := authed(t, h, http.MethodPost, "/v1/streams/"+generic.Stream.StreamID+"/secret", token, `{"secret":"tok","allow_query_token":true}`); w.Code != http.StatusNoContent {
+		t.Fatalf("arm allow_query_token: status = %d body %s", w.Code, w.Body.String())
+	}
+	if w := authed(t, h, http.MethodGet, "/v1/streams/"+generic.Stream.StreamID, token, ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"query_token":true`) {
+		t.Fatalf("arm did not land: %d %s", w.Code, w.Body.String())
+	}
+	if w := authed(t, h, http.MethodPost, "/v1/streams/"+generic.Stream.StreamID+"/secret", token, `{"secret":"tok3","allow_query_token":false}`); w.Code != http.StatusNoContent {
+		t.Fatalf("disarm allow_query_token: status = %d body %s", w.Code, w.Body.String())
+	}
+	if w := authed(t, h, http.MethodGet, "/v1/streams/"+generic.Stream.StreamID, token, ""); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"query_token":false`) {
+		t.Fatalf("explicit false did not disarm: %d %s", w.Code, w.Body.String())
+	}
+
 	// Errors: bad source 400, unknown stream 404, unauthenticated 401.
 	if w := authed(t, h, http.MethodPost, "/v1/streams", token, `{"name":"x","source":"pigeon"}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("bad source: status = %d", w.Code)

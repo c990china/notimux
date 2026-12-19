@@ -3,6 +3,8 @@ package ingest
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -173,6 +175,73 @@ func TestGenericTokenLifecycle(t *testing.T) {
 	}
 	if err := a.Verify(ctx, rotated.IngestConfig, Delivery{Body: []byte("x")}); err == nil {
 		t.Fatal("rotated stream should require the new token")
+	}
+
+	// The query transport is sticky state (issue #19): armed once, it
+	// survives a secret change whose request leaves the flag absent —
+	// a config rebuilt from the request alone would silently turn the
+	// transport back off — and it survives rotation. Only an explicit
+	// false disarms it.
+	yes, no := true, false
+	if _, err := a.SetSecret(ctx, rotated.IngestConfig, SetSecretRequest{AcceptUnauthenticated: true, AllowQueryToken: &yes}); err == nil {
+		t.Fatal("allow_query_token and accept_unauthenticated together should be rejected")
+	}
+	armed, err := a.SetSecret(ctx, rotated.IngestConfig, SetSecretRequest{Secret: "tok-q", AllowQueryToken: &yes})
+	if err != nil {
+		t.Fatalf("arm query token: %v", err)
+	}
+	st, err = a.Status(armed)
+	if err != nil || st["query_token"] != true {
+		t.Fatalf("status after arm = %v, %v", st, err)
+	}
+	// The anti-trap case: a plain secret change, flag absent in the
+	// request, must keep the transport armed.
+	kept, err := a.SetSecret(ctx, armed, SetSecretRequest{Secret: "tok-q2"})
+	if err != nil {
+		t.Fatalf("secret change on an armed stream: %v", err)
+	}
+	st, err = a.Status(kept)
+	if err != nil || st["query_token"] != true {
+		t.Fatalf("a plain secret change disarmed the query transport: %v, %v", st, err)
+	}
+	// Rotation preserves it too: a credential change is not a
+	// transport change.
+	rotQ, err := a.Rotate(ctx, kept, req)
+	if err != nil {
+		t.Fatalf("rotate armed: %v", err)
+	}
+	st, err = a.Status(rotQ.IngestConfig)
+	if err != nil || st["query_token"] != true {
+		t.Fatalf("rotate disarmed the query transport: %v, %v", st, err)
+	}
+	// The armed query form really verifies.
+	if err := a.Verify(ctx, rotQ.IngestConfig, Delivery{Query: url.Values{"token": {"tok-q2"}}, Body: []byte("x")}); err != nil {
+		t.Fatalf("armed query transport rejected the previous token: %v", err)
+	}
+	// An explicit false disarms it; the header keeps working.
+	off, err := a.SetSecret(ctx, rotQ.IngestConfig, SetSecretRequest{Secret: "tok-h", AllowQueryToken: &no})
+	if err != nil {
+		t.Fatalf("disarm query token: %v", err)
+	}
+	st, err = a.Status(off)
+	if err != nil || st["query_token"] != false {
+		t.Fatalf("status after disarm = %v, %v", st, err)
+	}
+	if err := a.Verify(ctx, off, Delivery{Query: url.Values{"token": {"tok-h"}}, Body: []byte("x")}); err == nil {
+		t.Fatal("query token accepted after an explicit disarm")
+	}
+	if err := a.Verify(ctx, off, Delivery{Header: http.Header{"Authorization": {"Bearer tok-h"}}, Body: []byte("x")}); err != nil {
+		t.Fatalf("header token rejected after disarm: %v", err)
+	}
+	// The accept_unauthenticated disarm-everything path drops the
+	// flag with it: an unauthenticated stream has no token to carry.
+	bare, err := a.SetSecret(ctx, off, SetSecretRequest{AcceptUnauthenticated: true})
+	if err != nil {
+		t.Fatalf("opt in after disarm: %v", err)
+	}
+	st, err = a.Status(bare)
+	if err != nil || st["unauthenticated"] != true || st["query_token"] != false {
+		t.Fatalf("status after unauthenticated clear = %v, %v", st, err)
 	}
 }
 

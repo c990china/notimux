@@ -248,15 +248,20 @@ func (s *Service) Get(ctx context.Context, owner core.Account, id string) (Statu
 
 // SetSecretRequest is a set_stream_secret call from either face.
 // Secret must be non-empty unless AcceptUnauthenticated is set.
+// AllowQueryToken is the generic-only transport opt-in (issue #19):
+// nil keeps the stream's current posture, true also accepts the token
+// as ?token=, false returns the stream to header-only.
 type SetSecretRequest struct {
 	Secret                string
 	AcceptUnauthenticated bool
+	AllowQueryToken       *bool
 }
 
 // SetSecret stores a provider-generated credential (stripe-style) or a
 // replacement shared token (generic). An empty secret is an error.
 // AcceptUnauthenticated is the only disarm, and only generic honors it.
-// Sources that own their credentials reject the call.
+// AllowQueryToken is the generic-only query-transport opt-in; only
+// generic honors it. Sources that own their credentials reject the call.
 func (s *Service) SetSecret(ctx context.Context, owner core.Account, id string, req SetSecretRequest) error {
 	if err := s.allowMutation(owner); err != nil {
 		return err
@@ -266,6 +271,9 @@ func (s *Service) SetSecret(ctx context.Context, owner core.Account, id string, 
 	}
 	if req.Secret != "" && req.AcceptUnauthenticated {
 		return fmt.Errorf("%w: secret and accept_unauthenticated are mutually exclusive", ErrInvalid)
+	}
+	if req.AllowQueryToken != nil && req.AcceptUnauthenticated {
+		return fmt.Errorf("%w: allow_query_token and accept_unauthenticated are mutually exclusive", ErrInvalid)
 	}
 	if len(req.Secret) > 512 {
 		return errors.New("streams: secret too long (max 512 characters)")
@@ -285,6 +293,7 @@ func (s *Service) SetSecret(ctx context.Context, owner core.Account, id string, 
 	updated, err := adapter.SetSecret(ctx, cfg, ingest.SetSecretRequest{
 		Secret:                req.Secret,
 		AcceptUnauthenticated: req.AcceptUnauthenticated,
+		AllowQueryToken:       req.AllowQueryToken,
 	})
 	if err != nil {
 		return err

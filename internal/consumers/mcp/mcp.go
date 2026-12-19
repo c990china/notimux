@@ -368,6 +368,7 @@ type setStreamSecretIn struct {
 	StreamID              string `json:"stream_id" jsonschema:"ID of your stream"`
 	Secret                string `json:"secret,omitempty" jsonschema:"the provider-generated signing secret (stripe), or a replacement shared token (generic). Required unless accept_unauthenticated is true."`
 	AcceptUnauthenticated bool   `json:"accept_unauthenticated,omitempty" jsonschema:"generic streams only: accept deliveries with no token. The URL is then the only credential. Do not set this together with secret."`
+	AllowQueryToken       *bool  `json:"allow_query_token,omitempty" jsonschema:"generic streams only: absent keeps the stream's current posture; true also accepts the token as '?token=' — it will then appear in a fronting proxy's access log; false returns the stream to the Authorization header alone. Do not set this together with accept_unauthenticated."`
 }
 
 type setStreamSecretOut struct {
@@ -386,6 +387,7 @@ func (s *Server) addSetStreamSecret() {
 		if err := s.opts.Streams.SetSecret(ctx, owner, in.StreamID, streams.SetSecretRequest{
 			Secret:                in.Secret,
 			AcceptUnauthenticated: in.AcceptUnauthenticated,
+			AllowQueryToken:       in.AllowQueryToken,
 		}); err != nil {
 			return nil, setStreamSecretOut{}, toolError(err)
 		}

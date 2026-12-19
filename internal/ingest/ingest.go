@@ -35,9 +35,14 @@ var ErrBadDelivery = errors.New("ingest: delivery rejected")
 // SetSecretRequest is one set_stream_secret call. Secret must be
 // non-empty unless AcceptUnauthenticated is set, and only the generic
 // adapter honors that flag. An empty Secret never means "clear".
+// AllowQueryToken is the generic-only transport opt-in (issue #19):
+// nil keeps the stream's current posture, true also accepts the token
+// as ?token= (it will sit in a fronting proxy's access log), false
+// returns the stream to header-only.
 type SetSecretRequest struct {
 	Secret                string
 	AcceptUnauthenticated bool
+	AllowQueryToken       *bool
 }
 
 // RotationGrace is how long a replaced credential stays valid, so

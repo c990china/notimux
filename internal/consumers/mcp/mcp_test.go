@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -284,6 +285,106 @@ func TestSetStreamSecretArmingOverMCP(t *testing.T) {
 	hooks.ServeHTTP(w, r)
 	if w.Code != http.StatusOK {
 		t.Fatalf("unauthenticated POST after opt-in: status %d body %s", w.Code, w.Body.String())
+	}
+}
+
+// TestGenericQueryTokenOptInOverMCP pins issue #19's owner surface: the
+// query transport is off by default, arms only through an explicit
+// set_stream_secret flag, survives a plain secret change, and disarms
+// by an explicit false. The handler half answers accordingly.
+func TestGenericQueryTokenOptInOverMCP(t *testing.T) {
+	ctx := context.Background()
+	ts, st, log, _ := newTestStack(t, Options{})
+	cs, _ := registerAndConnect(ctx, t, ts, st, "query-bot")
+
+	created := callTool(t, cs, "create_stream", map[string]any{"name": "catch-all", "source": "generic"})
+	streamID, _ := created["stream_id"].(string)
+	secret, _ := created["secret"].(string)
+	if streamID == "" || secret == "" {
+		t.Fatalf("create_stream: %v", created)
+	}
+
+	hooks := ingest.NewHandler(ingest.HandlerOptions{
+		Store:        st,
+		Log:          log,
+		Registry:     ingest.NewRegistry(ingest.GenericAdapter{}),
+		MaxBodyBytes: 1 << 20,
+	})
+	post := func(path string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"ok":true}`))
+		w := httptest.NewRecorder()
+		hooks.ServeHTTP(w, r)
+		return w
+	}
+	postHeader := func(token string, query string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "/hooks/"+streamID+query, strings.NewReader(`{"ok":true}`))
+		r.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		hooks.ServeHTTP(w, r)
+		return w
+	}
+
+	// Off by default: the query form answers like any wrong
+	// credential, while the header works. The minted secret is base64,
+	// so the query is form-encoded — its rejection means the transport
+	// is off, not that the token was mangled in transit.
+	if w := post("/hooks/" + streamID + "?" + url.Values{"token": {secret}}.Encode()); w.Code != http.StatusUnauthorized {
+		t.Fatalf("query token on a default stream: status %d", w.Code)
+	}
+	if w := postHeader(secret, ""); w.Code != http.StatusOK {
+		t.Fatalf("header token on a default stream: status %d", w.Code)
+	}
+
+	// The flag has to cross the tool boundary (issue #19): a forgotten
+	// copy in the handler would leave the arm below a silent no-op.
+	callTool(t, cs, "set_stream_secret", map[string]any{
+		"stream_id":         streamID,
+		"secret":            "tok-query",
+		"allow_query_token": true,
+	})
+	if w := post("/hooks/" + streamID + "?token=tok-query"); w.Code != http.StatusOK {
+		t.Fatalf("query token on an armed stream: status %d body %s", w.Code, w.Body.String())
+	}
+
+	// A plain secret change must keep the transport armed — the
+	// sticky-state rule (a config rebuilt from the request alone would
+	// silently turn it back off).
+	callTool(t, cs, "set_stream_secret", map[string]any{
+		"stream_id": streamID,
+		"secret":    "tok-query2",
+	})
+	if w := post("/hooks/" + streamID + "?token=tok-query2"); w.Code != http.StatusOK {
+		t.Fatalf("plain secret change disarmed the query transport: status %d", w.Code)
+	}
+
+	// A junk query never defeats a good header, armed or not.
+	if w := postHeader("tok-query2", "?token=tok-wrong"); w.Code != http.StatusOK {
+		t.Fatalf("a wrong query token defeated a good header: status %d", w.Code)
+	}
+
+	// An explicit false disarms it; the header keeps working.
+	callTool(t, cs, "set_stream_secret", map[string]any{
+		"stream_id":         streamID,
+		"secret":            "tok-header",
+		"allow_query_token": false,
+	})
+	if w := post("/hooks/" + streamID + "?token=tok-header"); w.Code != http.StatusUnauthorized {
+		t.Fatalf("query token after an explicit disarm: status %d", w.Code)
+	}
+	if w := postHeader("tok-header", ""); w.Code != http.StatusOK {
+		t.Fatalf("header token after disarm: status %d", w.Code)
+	}
+
+	// The flag never combines with accept_unauthenticated.
+	if res, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name: "set_stream_secret",
+		Arguments: map[string]any{
+			"stream_id":              streamID,
+			"accept_unauthenticated": true,
+			"allow_query_token":      true,
+		},
+	}); err != nil || !res.IsError {
+		t.Fatalf("flag and accept_unauthenticated together should fail: err=%v res=%+v", err, res)
 	}
 }
 

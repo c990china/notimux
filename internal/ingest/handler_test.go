@@ -171,6 +171,35 @@ func TestHandlerUnknownStreamAndMissingConfig(t *testing.T) {
 	}
 }
 
+// TestHandlerReferrerPolicy pins issue #19's browser half: the ingest
+// route answers with Referrer-Policy: no-referrer on every response, so
+// a credential-bearing URL loaded in a browser does not leak onward as
+// Referer. The header is set in ServeHTTP before the mux writes
+// anything, covering the POST path and the mux's own 405 for browser
+// GETs alike. It does not scrub a fronting proxy's access log.
+func TestHandlerReferrerPolicy(t *testing.T) {
+	ts, st, _ := testHandler(t, 1<<20)
+	streamID, _ := makeStream(t, st, "generic")
+
+	// A rejected POST (no credential) still carries the header.
+	if w := post(t, ts, "/hooks/"+streamID, nil, "{}"); w.Code != http.StatusUnauthorized {
+		t.Fatalf("uncredentialed POST: status %d", w.Code)
+	} else if w.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("POST response Referrer-Policy = %q", w.Header().Get("Referrer-Policy"))
+	}
+
+	// The mux's own 405 for a browser GET carries it too.
+	r := httptest.NewRequest(http.MethodGet, ts.URL+"/hooks/"+streamID, nil)
+	gw := httptest.NewRecorder()
+	ts.Config.Handler.ServeHTTP(gw, r)
+	if gw.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET status = %d, want 405", gw.Code)
+	}
+	if gw.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("GET response Referrer-Policy = %q", gw.Header().Get("Referrer-Policy"))
+	}
+}
+
 func TestHandlerBodyCap(t *testing.T) {
 	ts, st, _ := testHandler(t, 64) // tiny cap for the test
 	streamID, _ := makeStream(t, st, "generic")

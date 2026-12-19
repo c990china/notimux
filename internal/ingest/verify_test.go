@@ -369,15 +369,34 @@ func TestGenericVerify(t *testing.T) {
 		t.Fatalf("bearer delivery rejected: %v", err)
 	}
 
-	// Query parameter.
+	// The query form is off by default (issue #19): its token rides
+	// the request target into fronting proxies' access logs, so a
+	// default stream answers it like any wrong credential.
 	d = Delivery{Query: url.Values{"token": {"tok-abc"}}, Body: body}
-	if err := (GenericAdapter{}).Verify(ctx, cfg, d); err != nil {
-		t.Fatalf("query-token delivery rejected: %v", err)
+	if err := (GenericAdapter{}).Verify(ctx, cfg, d); err == nil {
+		t.Fatal("query-token delivery accepted on a default stream")
+	}
+
+	// An armed stream accepts the query form.
+	armed, _ := json.Marshal(genericConfig{Token: "tok-abc", AllowQueryToken: true})
+	if err := (GenericAdapter{}).Verify(ctx, armed, d); err != nil {
+		t.Fatalf("query-token delivery rejected on an armed stream: %v", err)
+	}
+
+	// A present header always wins: junk in the query never defeats a
+	// good header, armed or not.
+	dual := Delivery{
+		Header: http.Header{"Authorization": {"Bearer tok-abc"}},
+		Query:  url.Values{"token": {"tok-wrong"}},
+		Body:   body,
+	}
+	if err := (GenericAdapter{}).Verify(ctx, cfg, dual); err != nil {
+		t.Fatalf("a wrong query token defeated a good header: %v", err)
 	}
 
 	// Wrong token.
 	d = Delivery{Query: url.Values{"token": {"tok-wrong"}}, Body: body}
-	if err := (GenericAdapter{}).Verify(ctx, cfg, d); err == nil {
+	if err := (GenericAdapter{}).Verify(ctx, armed, d); err == nil {
 		t.Fatal("wrong token accepted")
 	}
 
@@ -407,8 +426,10 @@ func TestGenericVerify(t *testing.T) {
 // TestGenericVerifyRotationGrace pins issue #18: a just-rotated generic
 // stream still verifies its previous token until the grace ends — the
 // same cutover cushion the signed adapters give their senders. The
-// within-grace config comes from the adapter's own Rotate, so the test
-// is about the stream a client just rotated, not a hand-built shape.
+// stream is armed for the query transport first (issue #19), so the
+// query leg rides the exact path a real armed stream takes: the flag
+// survives SetSecret and Rotate, and the grace window answers on
+// whichever transport resolved.
 func TestGenericVerifyRotationGrace(t *testing.T) {
 	ctx := context.Background()
 	req := ConfigureRequest{StreamID: "strm_gr", BaseURL: "https://h.example.com"}
@@ -416,19 +437,27 @@ func TestGenericVerifyRotationGrace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("configure: %v", err)
 	}
-	rot, err := (GenericAdapter{}).Rotate(ctx, r1.IngestConfig, req)
+	arm := true
+	armed, err := (GenericAdapter{}).SetSecret(ctx, r1.IngestConfig, SetSecretRequest{Secret: "tok-armed", AllowQueryToken: &arm})
+	if err != nil {
+		t.Fatalf("arm the query transport: %v", err)
+	}
+	rot, err := (GenericAdapter{}).Rotate(ctx, armed, req)
 	if err != nil {
 		t.Fatalf("rotate: %v", err)
 	}
 	body := []byte(`hello`)
 
-	// The previous token passes within the grace, on both transports
-	// the current token serves.
-	oldBearer := Delivery{Header: http.Header{"Authorization": {"Bearer " + r1.Secret}}, Body: body}
+	// The previous token passes within the grace on the header.
+	oldBearer := Delivery{Header: http.Header{"Authorization": {"Bearer tok-armed"}}, Body: body}
 	if err := (GenericAdapter{}).Verify(ctx, rot.IngestConfig, oldBearer); err != nil {
 		t.Fatalf("previous token should pass within the grace window: %v", err)
 	}
-	oldQuery := Delivery{Query: url.Values{"token": {r1.Secret}}, Body: body}
+
+	// ...and on the query form, because the armed stream's flag
+	// survived the rotation — rotation is a credential change, not a
+	// transport change.
+	oldQuery := Delivery{Query: url.Values{"token": {"tok-armed"}}, Body: body}
 	if err := (GenericAdapter{}).Verify(ctx, rot.IngestConfig, oldQuery); err != nil {
 		t.Fatalf("previous token should pass on the query transport within the grace window: %v", err)
 	}
@@ -448,12 +477,16 @@ func TestGenericVerifyRotationGrace(t *testing.T) {
 
 	// After the grace expires, only the current token passes.
 	expired, _ := json.Marshal(genericConfig{
-		Token:       rot.Secret,
-		PrevToken:   r1.Secret,
-		PrevExpires: time.Now().Add(-time.Minute),
+		Token:           rot.Secret,
+		PrevToken:       "tok-armed",
+		PrevExpires:     time.Now().Add(-time.Minute),
+		AllowQueryToken: true,
 	})
 	if err := (GenericAdapter{}).Verify(ctx, expired, oldBearer); err == nil {
 		t.Fatal("previous token should fail after the grace window")
+	}
+	if err := (GenericAdapter{}).Verify(ctx, expired, oldQuery); err == nil {
+		t.Fatal("previous token should fail on the query transport after the grace window")
 	}
 	if err := (GenericAdapter{}).Verify(ctx, expired, newBearer); err != nil {
 		t.Fatalf("current token should still pass after the grace window: %v", err)

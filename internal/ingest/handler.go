@@ -76,6 +76,13 @@ func NewHandler(opts HandlerOptions) *Handler {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// A browser load of a credential-bearing URL (a ?token= delivery
+	// URL pasted or linked) must not leak it onward as Referer
+	// (issue #19). Set before the mux writes anything, so the POST
+	// path and the mux's own 405 for browser GETs are both covered.
+	// This helps the browser leak only — it does not scrub a fronting
+	// proxy's access log.
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	h.mux.ServeHTTP(w, r)
 }
 

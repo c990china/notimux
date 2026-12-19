@@ -395,6 +395,9 @@ func (s *Server) handleGetStream(w http.ResponseWriter, r *http.Request) {
 type setSecretRequest struct {
 	Secret                string `json:"secret"`
 	AcceptUnauthenticated bool   `json:"accept_unauthenticated"`
+	// AllowQueryToken is tri-state: absent keeps the generic stream's
+	// query-transport posture, true arms it, false disarms it.
+	AllowQueryToken *bool `json:"allow_query_token"`
 }
 
 // handleSetStreamSecret stores a provider-generated secret (stripe-style)
@@ -413,6 +416,7 @@ func (s *Server) handleSetStreamSecret(w http.ResponseWriter, r *http.Request) {
 	if err := s.streams.SetSecret(r.Context(), owner, r.PathValue("id"), streams.SetSecretRequest{
 		Secret:                req.Secret,
 		AcceptUnauthenticated: req.AcceptUnauthenticated,
+		AllowQueryToken:       req.AllowQueryToken,
 	}); err != nil {
 		s.streamError(w, r, err)
 		return

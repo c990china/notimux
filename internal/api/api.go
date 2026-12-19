@@ -59,7 +59,14 @@ func (s *Server) SetSubscriptionRemover(r SubscriptionRemover) {
 	s.subs = r
 }
 
-// Handler builds the route table.
+// Handler builds the /v1 route table behind the surface-wide body
+// read deadline (#20) — armed at entry, never cleared by us: net/http
+// zeroes the conn deadline once a request body is drained (at EOF it
+// starts the background read, which clears the deadline; bodyless
+// requests clear it immediately), and the post-handler drain of an
+// unread body inherits the armed deadline. That drain is what finally
+// releases the goroutine a trickle is squatting, including on the
+// early-return paths (rate limits, auth) that never reach a decode.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
@@ -76,7 +83,19 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/streams/{id}/secret", s.auth(s.handleSetStreamSecret))
 	mux.HandleFunc("POST /v1/streams/{id}/rotate", s.auth(s.handleRotateStream))
 	mux.HandleFunc("DELETE /v1/streams/{id}", s.auth(s.handleDeleteStream))
-	return mux
+	return s.readDeadline(mux)
+}
+
+// readDeadline arms the body read deadline around next (#20).
+func (s *Server) readDeadline(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(bodyReadTimeout)); err != nil {
+			// Nothing wraps w on this surface, so this is unreachable in
+			// practice; degrade to the size cap alone rather than refuse.
+			s.log.Warn("body read deadline unavailable", "err", err)
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // auth wraps a handler with the bearer-token middleware.
@@ -465,7 +484,15 @@ func (s *Server) streamError(w http.ResponseWriter, r *http.Request, err error) 
 	}
 }
 
-// decodeBody parses a small JSON request body.
+// bodyReadTimeout bounds how long a /v1 request body may take to
+// arrive (issue #20): MaxBytesReader caps bytes, not time, and a
+// trickled body would otherwise hold the goroutine — through the
+// handler's own read and net/http's post-handler drain alike. A var so
+// tests can shorten it (the testBeforeSubscribeUpsert seam precedent).
+var bodyReadTimeout = 30 * time.Second
+
+// decodeBody parses a small JSON request body. The read runs under
+// the surface deadline armed in Handler (#20).
 func decodeBody(w http.ResponseWriter, r *http.Request, v any) error {
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(v); err != nil {
 		return fmt.Errorf("invalid JSON body")

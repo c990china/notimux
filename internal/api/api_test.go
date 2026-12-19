@@ -1,16 +1,21 @@
 package api
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/typograph/notimux/internal/config"
 	"github.com/typograph/notimux/internal/core/logtest"
@@ -244,6 +249,52 @@ func TestRegisterUnlimitedCountFailureStays500(t *testing.T) {
 	}
 }
 
+// TestRegisterTrickledBodyCutOff pins #20 on /v1: the decode runs
+// under the body read deadline, so a trickled registration body is cut
+// instead of holding the goroutine — and no account is created.
+func TestRegisterTrickledBodyCutOff(t *testing.T) {
+	orig := bodyReadTimeout
+	bodyReadTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { bodyReadTimeout = orig })
+
+	h, st := newTestServerStore(t, config.Config{})
+	ts := httptest.NewServer(h)
+	t.Cleanup(ts.Close)
+
+	// Headers promising 512 bytes, then a few and silence: the body
+	// never finishes.
+	conn, err := net.DialTimeout("tcp", ts.Listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	req := "POST /v1/agents HTTP/1.1\r\n" +
+		"Host: api\r\n" +
+		"Content-Type: application/json\r\n" +
+		"Content-Length: 512\r\n\r\n" +
+		`{"name":"tr`
+	if _, err := conn.Write([]byte(req)); err != nil {
+		t.Fatalf("write headers: %v", err)
+	}
+
+	// The cut must land inside the bound: the invalid-JSON 400 arrives
+	// and the server closes the connection (the body was never
+	// drained).
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("read deadline: %v", err)
+	}
+	resp, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("the trickle was never cut: %v", err)
+	}
+	if !strings.Contains(string(resp), "400 Bad Request") {
+		t.Fatalf("cut answer = %q, want the invalid-JSON 400", resp)
+	}
+	if n, err := st.CountAccounts(context.Background()); err != nil || n != 0 {
+		t.Fatalf("a cut trickle created an account: count %d, %v", n, err)
+	}
+}
+
 func TestAuthRequired(t *testing.T) {
 	h := newTestServer(t, "")
 
@@ -460,5 +511,57 @@ func TestStreamOwnershipAcrossAccounts(t *testing.T) {
 	// And Bob's list does not include it.
 	if w := authed(t, h, http.MethodGet, "/v1/streams", bob, ""); strings.Contains(w.Body.String(), id) {
 		t.Fatal("bob's list should not contain alice's stream")
+	}
+}
+
+// TestRegisterKeepAliveSurvivesTheDeadline pins the never-clear
+// contract's other half: once decodeBody drains the body to EOF,
+// net/http clears the deadline before the response is even written —
+// so the connection survives an idle gap past the deadline and
+// serves the next registration.
+func TestRegisterKeepAliveSurvivesTheDeadline(t *testing.T) {
+	orig := bodyReadTimeout
+	bodyReadTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { bodyReadTimeout = orig })
+
+	h, st := newTestServerStore(t, config.Config{})
+	ts := httptest.NewServer(h)
+	t.Cleanup(ts.Close)
+
+	conn, err := net.DialTimeout("tcp", ts.Listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	br := bufio.NewReader(conn)
+	register := func(tag, name string) {
+		t.Helper()
+		body := `{"name":"` + name + `"}`
+		req := "POST /v1/agents HTTP/1.1\r\n" +
+			"Host: api\r\n" +
+			"Content-Type: application/json\r\n" +
+			"Content-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body
+		if _, err := conn.Write([]byte(req)); err != nil {
+			t.Fatalf("%s: write: %v", tag, err)
+		}
+		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("%s: a stale deadline killed the keep-alive: %v", tag, err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("%s: status %d", tag, resp.StatusCode)
+		}
+	}
+
+	register("first POST", "ka-1")
+	// Idle past the deadline: a stale one would have failed the
+	// background read in the gap and closed the connection.
+	time.Sleep(250 * time.Millisecond)
+	register("second POST on the same conn", "ka-2")
+
+	if n, err := st.CountAccounts(context.Background()); err != nil || n != 2 {
+		t.Fatalf("keep-alive registrations: count %d, %v", n, err)
 	}
 }

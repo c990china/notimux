@@ -1,11 +1,13 @@
 package rss
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/xml"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -364,4 +366,81 @@ func TestFeedSuffixOptional(t *testing.T) {
 		}
 		r.Body.Close()
 	}
+}
+
+// TestTrickledBodyIsCutOff pins #20 on the feed surface: the handler
+// never reads a body, so a trickled POST would otherwise squat the
+// post-handler drain — the 405 sits buffered while the goroutine
+// blocks. The entry-armed deadline releases it.
+func TestTrickledBodyIsCutOff(t *testing.T) {
+	log := logtest.NewMem()
+	ts := newFeedServer(t, log, func(o *Options) { o.BodyReadTimeout = 150 * time.Millisecond })
+
+	// Headers promising 1024 bytes, then a few and silence: the body
+	// never finishes.
+	conn, err := net.DialTimeout("tcp", ts.Listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	req := "POST /feeds/strm_x.rss HTTP/1.1\r\n" +
+		"Host: feeds\r\n" +
+		"Content-Type: application/json\r\n" +
+		"Content-Length: 1024\r\n\r\n" +
+		`{"partial`
+	if _, err := conn.Write([]byte(req)); err != nil {
+		t.Fatalf("write headers: %v", err)
+	}
+
+	// The cut must land inside the bound: the 405 arrives and the
+	// server closes the connection (the body was never drained).
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("read deadline: %v", err)
+	}
+	resp, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("the trickle was never cut: %v", err)
+	}
+	if !strings.Contains(string(resp), "405 Method Not Allowed") {
+		t.Fatalf("cut answer = %q, want the feed's 405", resp)
+	}
+}
+
+// TestKeepAliveSurvivesTheDeadline pins the never-clear contract's
+// other half: after a served request the conn deadline is net/http's
+// again — cleared immediately for a bodyless GET — so the connection
+// survives an idle gap past the deadline and serves the next request.
+func TestKeepAliveSurvivesTheDeadline(t *testing.T) {
+	log := logtest.NewMem()
+	ts := newFeedServer(t, log, func(o *Options) { o.BodyReadTimeout = 150 * time.Millisecond })
+
+	conn, err := net.DialTimeout("tcp", ts.Listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	br := bufio.NewReader(conn)
+	get := "GET /feeds/strm_a.rss HTTP/1.1\r\nHost: feeds\r\n\r\n"
+
+	fetch := func(tag string) {
+		t.Helper()
+		if _, err := conn.Write([]byte(get)); err != nil {
+			t.Fatalf("%s: write: %v", tag, err)
+		}
+		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			t.Fatalf("%s: a stale deadline killed the keep-alive: %v", tag, err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status %d", tag, resp.StatusCode)
+		}
+	}
+
+	fetch("first GET")
+	// Idle past the deadline: a stale one would have failed the
+	// background read in the gap and closed the connection.
+	time.Sleep(250 * time.Millisecond)
+	fetch("second GET on the same conn")
 }

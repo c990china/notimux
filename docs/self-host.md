@@ -3,6 +3,11 @@
 One static binary (or one container): embedded NATS with JetStream,
 SQLite metadata, everything else in-process. No external dependencies.
 
+**Platform support.** notimux targets Linux servers, and the shipped
+artifact is the Alpine container in `deploy/`. Native Windows is not a
+supported server target — WSL and Docker Desktop run the Linux binary.
+There is no Windows build in CI or in any release artifact.
+
 ## Quickstart
 
 ```sh

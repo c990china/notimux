@@ -96,6 +96,10 @@ docker compose -f deploy/compose.single.yml up -d
 # (deferred to the SaaS path — see ROADMAP §9)
 ```
 
+**Platform support:** Linux servers and the Alpine container in
+`deploy/`. Native Windows is not a supported server target; WSL and
+Docker Desktop run the Linux binary.
+
 ## Documentation
 
 | Doc | What |

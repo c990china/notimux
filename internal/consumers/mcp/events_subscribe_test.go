@@ -1473,3 +1473,52 @@ func TestVerifyHostsPacing(t *testing.T) {
 		t.Fatalf("cancelled take = %v, want context.Canceled", err)
 	}
 }
+
+// TestVerifyHostsPrunesIdle pins #50: a bucket idle past the stale
+// window is forgotten on the next reserve, while a recently used
+// host's bucket — drained state included — survives the sweep and is
+// never wholesale-reset. A one-hour refill keeps the test off the
+// wall clock: no bucket can refill mid-test on its own.
+func TestVerifyHostsPrunesIdle(t *testing.T) {
+	v := newVerifyHosts(2, time.Hour)
+
+	// Drain both hosts so a reset would be visible: each bucket starts
+	// full and ends empty.
+	for _, host := range []string{"idle", "active"} {
+		for i := 0; i < 2; i++ {
+			if _, ok := v.reserve(host); !ok {
+				t.Fatalf("burst take %d for %s waited", i, host)
+			}
+		}
+		if _, ok := v.reserve(host); ok {
+			t.Fatalf("dry bucket for %s handed out a token", host)
+		}
+	}
+
+	// "idle" fell out of use past the stale window; "active" was seen
+	// just now.
+	v.last["idle"] = time.Now().Add(-2 * staleVerifyHostAfter)
+
+	// A reserve for another host runs the opportunistic sweep.
+	if _, ok := v.reserve("fresh"); !ok {
+		t.Fatal("fresh host's burst take waited")
+	}
+	if _, ok := v.buckets["idle"]; ok {
+		t.Fatal("idle bucket was not pruned")
+	}
+	if _, ok := v.last["idle"]; ok {
+		t.Fatal("idle host's last-seen entry was not pruned")
+	}
+	if _, ok := v.buckets["active"]; !ok {
+		t.Fatal("active bucket was pruned")
+	}
+	if _, ok := v.reserve("active"); ok {
+		t.Fatal("active bucket was reset to full instead of kept drained")
+	}
+
+	// The forgotten host returns as a fresh full bucket — it would
+	// have refilled to full while untracked anyway.
+	if _, ok := v.reserve("idle"); !ok {
+		t.Fatal("re-created bucket for idle host was not full")
+	}
+}

@@ -96,14 +96,22 @@ const (
 	verifyHostRefill = time.Second
 )
 
+// staleVerifyHostAfter is when an idle verification bucket becomes
+// prunable (same rule as the ingest keyLimiters' staleKeyAfter): a host
+// not verified against for this long has refilled to its burst, so its
+// bucket is indistinguishable from a fresh one and safe to forget.
+const staleVerifyHostAfter = time.Hour
+
 // verifyHosts paces verification POSTs per destination host: one lazy
-// token bucket per host. Bounded state — one entry per host ever
-// verified against, a few words each.
+// token bucket per host. Idle buckets are forgotten opportunistically
+// (issue #50, see reserve), so the map is bounded by the hosts verified
+// against in the stale window, not by every host ever verified against.
 type verifyHosts struct {
 	mu      sync.Mutex
 	burst   float64
 	refill  time.Duration
 	buckets map[string]*verifyBucket
+	last    map[string]time.Time
 }
 
 type verifyBucket struct {
@@ -112,7 +120,23 @@ type verifyBucket struct {
 }
 
 func newVerifyHosts(burst int, refill time.Duration) *verifyHosts {
-	return &verifyHosts{burst: float64(burst), refill: refill}
+	return &verifyHosts{
+		burst:   float64(burst),
+		refill:  refill,
+		buckets: map[string]*verifyBucket{},
+		last:    map[string]time.Time{},
+	}
+}
+
+// pruneIdle forgets buckets idle past staleVerifyHostAfter. Caller holds
+// v.mu.
+func (v *verifyHosts) pruneIdle(now time.Time) {
+	for host := range v.buckets {
+		if now.Sub(v.last[host]) > staleVerifyHostAfter {
+			delete(v.buckets, host)
+			delete(v.last, host)
+		}
+	}
 }
 
 // take reserves one verification against host, waiting for the next
@@ -137,15 +161,28 @@ func (v *verifyHosts) take(ctx context.Context, host string) error {
 func (v *verifyHosts) reserve(host string) (time.Duration, bool) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	now := time.Now()
+	// Opportunistic prune instead of a wholesale reset: a wholesale
+	// reset could be *sprayed* — an attacker verifying against many
+	// distinct hosts would wipe every honest host's limiter in one
+	// shot. This sweep only forgets entries idle long enough for their
+	// buckets to have fully refilled anyway; a forgotten bucket refills
+	// while untracked, exactly like an idle ingest key.
+	if len(v.buckets) > 0 {
+		v.pruneIdle(now)
+	}
 	b, ok := v.buckets[host]
 	if !ok {
-		b = &verifyBucket{tokens: v.burst, last: time.Now()}
+		b = &verifyBucket{tokens: v.burst, last: now}
 		if v.buckets == nil {
 			v.buckets = map[string]*verifyBucket{}
 		}
 		v.buckets[host] = b
 	}
-	now := time.Now()
+	if v.last == nil {
+		v.last = map[string]time.Time{}
+	}
+	v.last[host] = now
 	if perSec := 1 / v.refill.Seconds(); perSec > 0 {
 		b.tokens += now.Sub(b.last).Seconds() * perSec
 		if b.tokens > v.burst {

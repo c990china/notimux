@@ -702,6 +702,74 @@ func TestWebhookSecretBoundToRow(t *testing.T) {
 	}
 }
 
+// TestListDeliverableWebhookSubscriptionsSkipsUnreadableRow pins issue
+// #52 at the store boundary: the strict list still fails on a row whose
+// sealed secret does not open (#24's refusal is correct and unchanged),
+// while the engine's skipping list returns the healthy rows, reports the
+// bad one by identity, and never hands it back as deliverable.
+func TestListDeliverableWebhookSubscriptionsSkipsUnreadableRow(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st := openEncrypted(t, dir+"/n.db", "", make([]byte, 32))
+	acct, err := st.CreateAccount(ctx, "skip-probe")
+	if err != nil {
+		t.Fatalf("account: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+
+	home := newWebhookRow(acct.ID, "sub_home", WebhookSubActive, now, now)
+	home.Secret = "whsec_home"
+	if err := st.UpsertWebhookSubscription(ctx, &home, time.Hour); err != nil {
+		t.Fatalf("upsert home: %v", err)
+	}
+	victim := newWebhookRow(acct.ID, "sub_victim", WebhookSubActive, now, now)
+	victim.Secret = "whsec_victim"
+	if err := st.UpsertWebhookSubscription(ctx, &victim, time.Hour); err != nil {
+		t.Fatalf("upsert victim: %v", err)
+	}
+
+	// The #24 shape: home's sealed blob copied verbatim onto victim.
+	var blob string
+	if err := st.db.QueryRowContext(ctx,
+		`SELECT secret FROM webhook_subscriptions WHERE id = ?`, home.ID,
+	).Scan(&blob); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx,
+		`UPDATE webhook_subscriptions SET secret = ? WHERE id = ?`,
+		blob, victim.ID,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// The strict contract other callers rely on is untouched.
+	if _, err := st.ListWebhookSubscriptions(ctx); err == nil {
+		t.Fatal("strict list should still fail on an unopenable secret")
+	}
+
+	subs, bad, err := st.ListDeliverableWebhookSubscriptions(ctx)
+	if err != nil {
+		t.Fatalf("deliverable list: %v", err)
+	}
+	if len(bad) != 1 {
+		t.Fatalf("bad rows = %d, want 1", len(bad))
+	}
+	got := bad[0]
+	if got.ID != victim.ID || got.StreamID != victim.StreamID || got.OwnerAccount != acct.ID {
+		t.Fatalf("bad row identity = %+v, want id %q stream %q owner %q",
+			got, victim.ID, victim.StreamID, acct.ID)
+	}
+	if got.Err == nil {
+		t.Fatal("bad row carries no unseal error")
+	}
+	if len(subs) != 1 || subs[0].ID != home.ID {
+		t.Fatalf("deliverable rows = %+v, want only %q", subs, home.ID)
+	}
+	if subs[0].Secret != "whsec_home" {
+		t.Fatalf("healthy secret = %q, want whsec_home", subs[0].Secret)
+	}
+}
+
 // TestWebhookLegacyBlobResealOnRead: enc1-era secret and prev_secret
 // blobs read through the old nil-AAD way, and the read re-seals both
 // in place bound to the row — inline on the single-row path, deferred

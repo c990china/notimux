@@ -229,6 +229,32 @@ func (s *Store) ListWebhookSubscriptions(ctx context.Context) ([]WebhookSubscrip
 	return s.queryWebhookSubscriptions(ctx, webhookCols+` WHERE status <> ?`, WebhookSubPending)
 }
 
+// UnreadableWebhookSecret is one row a skipping list left out because its
+// sealed secret could not be opened. The error is the store's unseal
+// failure — a class of failure, never key material or plaintext.
+type UnreadableWebhookSecret struct {
+	ID           string
+	StreamID     string
+	OwnerAccount string
+	Err          error
+}
+
+// ListDeliverableWebhookSubscriptions is ListWebhookSubscriptions for the
+// engine pass (issue #52): a row whose sealed secret cannot be opened is
+// skipped — and reported to the caller — instead of failing the whole
+// scan. The refusal itself is correct and stays (#24: a blob copied from
+// another row does not open as this one); the bug was that one bad row
+// aborted the pass and stalled delivery for every tenant and every
+// subscription. The bad row is never returned, so it can never be
+// delivered under a secret this server cannot read. Rows with a readable
+// secret come back exactly as ListWebhookSubscriptions returns them,
+// legacy re-seals included. The owner-facing lists stay strict: a caller
+// that asked for one account's grants must not silently lose one, and
+// only the delivery engine can act on a skipped row.
+func (s *Store) ListDeliverableWebhookSubscriptions(ctx context.Context) ([]WebhookSubscription, []UnreadableWebhookSecret, error) {
+	return s.readWebhookSubscriptions(ctx, true, webhookCols+` WHERE status <> ?`, WebhookSubPending)
+}
+
 // ListWebhookSubscriptionsByOwner returns one account's grants, oldest
 // first. The signing secret is on the struct for store callers; faces
 // that list grants must not return it.
@@ -515,12 +541,22 @@ func (s *Store) queryWebhookSubscription(ctx context.Context, query string, args
 }
 
 func (s *Store) queryWebhookSubscriptions(ctx context.Context, query string, args ...any) ([]WebhookSubscription, error) {
+	subs, _, err := s.readWebhookSubscriptions(ctx, false, query, args...)
+	return subs, err
+}
+
+// readWebhookSubscriptions runs one list query and unseals each row.
+// With skipUnreadable set, a row whose secret does not open is collected
+// into the bad slice and the scan carries on; otherwise the first such
+// row fails the call, the strict contract every other list caller keeps.
+func (s *Store) readWebhookSubscriptions(ctx context.Context, skipUnreadable bool, query string, args ...any) ([]WebhookSubscription, []UnreadableWebhookSecret, error) {
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, fmt.Errorf("store: query webhook subscriptions: %w", err)
+		return nil, nil, fmt.Errorf("store: query webhook subscriptions: %w", err)
 	}
 	defer rows.Close()
 	var subs []WebhookSubscription
+	var bad []UnreadableWebhookSecret
 	// Legacy re-seals queue up here and flush only after the read
 	// cursor closes — never write through an open scan.
 	type pendingReseal struct {
@@ -531,11 +567,22 @@ func (s *Store) queryWebhookSubscriptions(ctx context.Context, query string, arg
 	for rows.Next() {
 		sub, err := scanWebhookSubscription(rows)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		reseals, err := s.unsealWebhookSecret(&sub)
 		if err != nil {
-			return nil, err
+			if !skipUnreadable {
+				return nil, nil, err
+			}
+			// Identity fields are already scanned; only the secrets
+			// are unusable. Report the row, keep scanning.
+			bad = append(bad, UnreadableWebhookSecret{
+				ID:           sub.ID,
+				StreamID:     sub.StreamID,
+				OwnerAccount: sub.OwnerAccount,
+				Err:          err,
+			})
+			continue
 		}
 		if len(reseals) > 0 {
 			pending = append(pending, pendingReseal{sub.ID, reseals})
@@ -543,12 +590,12 @@ func (s *Store) queryWebhookSubscriptions(ctx context.Context, query string, arg
 		subs = append(subs, sub)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, p := range pending {
 		s.flushSecretReseals(ctx, p.subID, p.reseals)
 	}
-	return subs, nil
+	return subs, bad, nil
 }
 
 // secretReseal is one pending in-place legacy migration: column's old

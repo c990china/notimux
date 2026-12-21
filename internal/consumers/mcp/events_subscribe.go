@@ -59,6 +59,17 @@ const (
 	reasonHTTP4xx           = "http_4xx"
 	reasonHTTP5xx           = "http_5xx"
 	reasonChallengeFailed   = "challenge_failed"
+
+	// reasonSecretUnreadable is not a spec reason: it records an
+	// at-rest failure of this server's own store, never anything a
+	// receiver said (issue #52). A row whose sealed delivery secret
+	// does not open — a ciphertext bound to another row (#24) — can
+	// never be signed for or delivered under, so the engine skips the
+	// row, marks it with this category, and carries on with every other
+	// subscription instead of failing the whole pass. It rides the same
+	// categorical, no-oracle surface as the spec reasons: a class of
+	// failure, never bytes.
+	reasonSecretUnreadable = "secret_unreadable"
 )
 
 // TTL bounds (SEP-3415: clamping announces itself via refreshBefore —
@@ -199,9 +210,10 @@ type SubscribeEventsParams struct {
 // DeliveryStatus is the subscription's visible state — active, the
 // last successful delivery, and a categorical lastError from the
 // spec's enum (connection_refused, timeout, tls_error, http_4xx,
-// http_5xx, challenge_failed) — never response bytes (ROADMAP.md §6,
-// no oracle). It rides the subscribe result; the idempotent
-// re-subscribe doubles as its read path.
+// http_5xx, challenge_failed), plus the local secret_unreadable class
+// for a stored secret this server cannot open (#52) — never response
+// bytes (ROADMAP.md §6, no oracle). It rides the subscribe result; the
+// idempotent re-subscribe doubles as its read path.
 type DeliveryStatus struct {
 	Active         bool       `json:"active"`
 	LastDeliveryAt *time.Time `json:"lastDeliveryAt,omitempty"`

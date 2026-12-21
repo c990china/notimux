@@ -287,10 +287,25 @@ func (e *webhookEngine) pass(ctx context.Context) {
 		}
 	}
 
-	subs, err := e.s.opts.Store.ListWebhookSubscriptions(ctx)
+	subs, unreadable, err := e.s.opts.Store.ListDeliverableWebhookSubscriptions(ctx)
 	if err != nil {
 		e.s.opts.Logger.Warn("webhook engine pass failed", "error", err.Error())
 		return
+	}
+	// One row whose sealed secret cannot be opened must not stop the
+	// pass (issue #52): the refusal is correct (#24 — a copied
+	// ciphertext does not open, and nothing is ever delivered under a
+	// secret this server cannot read), but a shared pass that aborts on
+	// it stalls delivery for every tenant. Skip the row, record the
+	// categorical failure on it, and carry on with the rest.
+	for _, bad := range unreadable {
+		e.s.opts.Logger.Error("webhook subscription secret unreadable; skipping delivery",
+			"subscription_id", bad.ID, "stream_id", bad.StreamID,
+			"owner_account", bad.OwnerAccount, "error", bad.Err.Error())
+		if merr := e.s.opts.Store.MarkWebhookError(ctx, bad.ID, reasonSecretUnreadable, now); merr != nil {
+			e.s.opts.Logger.Warn("could not record unreadable secret",
+				"subscription_id", bad.ID, "error", merr.Error())
+		}
 	}
 	for _, sub := range subs {
 		if ctx.Err() != nil {

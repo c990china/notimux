@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/tls"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	_ "modernc.org/sqlite"
 
 	"github.com/typograph/notimux/internal/core/logtest"
 	"github.com/typograph/notimux/internal/delivery"
@@ -932,6 +934,120 @@ func TestWebhookEngineWatermarkErrorSkipsSub(t *testing.T) {
 	}
 	if seq, derr := decodePollCursor(ctlBody.Cursor, subB.StreamID); derr != nil || seq != 0 {
 		t.Fatalf("control cursor = seq %d (%v), want 0 — the floor the batch read", seq, derr)
+	}
+}
+
+// TestWebhookPassSkipsUnreadableSecret pins issue #52 end to end: one
+// subscription whose sealed secret cannot be opened — another row's
+// ciphertext copied onto it, the #24 attack — no longer aborts the
+// shared pass. The healthy subscription on the same store still gets
+// delivered, the bad row is skipped (nothing posted for it), and its
+// lastError records the categorical secret_unreadable class.
+func TestWebhookPassSkipsUnreadableSecret(t *testing.T) {
+	ctx := context.Background()
+	key := make([]byte, 32)
+	path := t.TempDir() + "/pass.db"
+	st, err := store.OpenSQLite(ctx, path, store.WithSecretKey(key))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	log := logtest.NewMem()
+	queue := memtest.New(log)
+
+	recv := newDeliveryReceiver()
+	rs := httptest.NewTLSServer(recv)
+	t.Cleanup(rs.Close)
+
+	acct, err := st.CreateAccount(ctx, "pass-skip-probe")
+	if err != nil {
+		t.Fatalf("account: %v", err)
+	}
+	mkSub := func(name, eventID string) store.WebhookSubscription {
+		t.Helper()
+		strm, err := st.CreateStream(ctx, acct.ID, name, "github")
+		if err != nil {
+			t.Fatalf("stream: %v", err)
+		}
+		now := time.Now()
+		sub := store.WebhookSubscription{
+			ID:           "sub_" + strm.ID,
+			OwnerAccount: acct.ID,
+			StreamID:     strm.ID,
+			URL:          rs.URL,
+			EventName:    "github.webhook",
+			Arguments:    `{"stream":"` + strm.ID + `"}`,
+			Secret:       testWhsec(t),
+			Status:       store.WebhookSubActive,
+			ExpiresAt:    now.Add(time.Hour),
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		}
+		if err := st.UpsertWebhookSubscription(ctx, &sub, time.Hour); err != nil {
+			t.Fatalf("upsert sub: %v", err)
+		}
+		appendEnvelope(t, log, strm.ID, eventID, now)
+		if err := queue.Ensure(ctx, strm.ID, sub.ID, 0); err != nil {
+			t.Fatalf("ensure queue: %v", err)
+		}
+		return sub
+	}
+	healthy := mkSub("healthy leg", "evt_ok")
+	broken := mkSub("broken leg", "evt_never")
+
+	// The #24 shape, written straight to the database: the healthy
+	// row's sealed blob copied verbatim onto the broken row. It is
+	// bound to the healthy row's id, so it cannot open as the broken
+	// one. A second connection on the same file keeps the test from
+	// needing store internals.
+	raw, err := sql.Open("sqlite", "file:"+path+"?_busy_timeout=5000")
+	if err != nil {
+		t.Fatalf("open raw connection: %v", err)
+	}
+	t.Cleanup(func() { _ = raw.Close() })
+	var blob string
+	if err := raw.QueryRowContext(ctx,
+		`SELECT secret FROM webhook_subscriptions WHERE id = ?`, healthy.ID,
+	).Scan(&blob); err != nil {
+		t.Fatalf("read healthy seal: %v", err)
+	}
+	if _, err := raw.ExecContext(ctx,
+		`UPDATE webhook_subscriptions SET secret = ? WHERE id = ?`, blob, broken.ID,
+	); err != nil {
+		t.Fatalf("copy seal onto broken row: %v", err)
+	}
+
+	srv := New(Options{
+		Store:               st,
+		Log:                 log,
+		Queue:               queue,
+		Version:             "test",
+		Logger:              noopLogger(),
+		WebhookAllowPrivate: true,
+		WebhookTLS:          &tls.Config{InsecureSkipVerify: true},
+	})
+	if srv.engine == nil {
+		t.Fatal("engine not built")
+	}
+
+	srv.engine.pass(ctx)
+
+	posts := recv.eventPosts()
+	if len(posts) != 1 || posts[0].Key != "evt_ok" || posts[0].SubID != healthy.ID {
+		t.Fatalf("posts = %+v, want exactly the healthy subscription's evt_ok", posts)
+	}
+
+	var category string
+	if err := raw.QueryRowContext(ctx,
+		`SELECT last_error FROM webhook_subscriptions WHERE id = ?`, broken.ID,
+	).Scan(&category); err != nil {
+		t.Fatalf("read broken row lastError: %v", err)
+	}
+	if category != reasonSecretUnreadable {
+		t.Fatalf("broken row lastError = %q, want %q", category, reasonSecretUnreadable)
 	}
 }
 

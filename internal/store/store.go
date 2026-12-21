@@ -14,7 +14,6 @@ import (
 	"embed"
 	"fmt"
 	"log/slog"
-	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -72,11 +71,17 @@ func OpenSQLite(ctx context.Context, path string, opts ...Option) (*Store, error
 	// Encode the filesystem path as a file: URI before appending the pragma
 	// query. A raw path can contain '?', '#' or '%' that SQLite's URI
 	// parser would otherwise read as the query/fragment or a percent
-	// escape (issue #51); url.URL percent-encodes those so the whole path
-	// survives as a single filename. The pragma query and journal_mode
-	// handling below are unchanged: DSN pragmas ride every connection,
-	// journal_mode is a database property set once on an idle database.
-	dsn := (&url.URL{Scheme: "file", Path: path}).String() + "?_busy_timeout=5000&_foreign_keys=1&_synchronous=NORMAL"
+	// escape (issue #51). We cannot use net/url.URL here: for a relative
+	// path it emits "file://name" because URL.String() writes "//" when
+	// Scheme is set and Host is empty, turning the first path segment into
+	// a host. Instead, escapeSQLiteURIPath percent-encodes only the three
+	// bytes that change URI semantics ('?', '#', '%') and leaves every
+	// other byte (including '/', '\', spaces and drive letters) untouched,
+	// preserving the original "file:" + path behaviour. The pragma query
+	// and journal_mode handling below are unchanged: DSN pragmas ride
+	// every connection, journal_mode is a database property set once on an
+	// idle database.
+	dsn := "file:" + escapeSQLiteURIPath(path) + "?_busy_timeout=5000&_foreign_keys=1&_synchronous=NORMAL"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("store: open %s: %w", path, err)
@@ -99,6 +104,31 @@ func OpenSQLite(ctx context.Context, path string, opts ...Option) (*Store, error
 		st.macKey = openOpts.secretKey
 	}
 	return st, nil
+}
+
+// escapeSQLiteURIPath percent-encodes only the three bytes that change the
+// meaning of a SQLite file: URI — '?' (query separator), '#' (fragment
+// separator) and '%' (escape introducer) — and leaves every other byte
+// untouched, including '/', '\', spaces and Windows drive letters. This
+// matches the original "file:" + path behaviour for relative paths, which
+// net/url.URL cannot do: url.URL.String() writes "//" when Scheme is set
+// and Host is empty, turning a relative filename into a host.
+func escapeSQLiteURIPath(path string) string {
+	var b strings.Builder
+	b.Grow(len(path))
+	for i := 0; i < len(path); i++ {
+		switch path[i] {
+		case '?':
+			b.WriteString("%3F")
+		case '#':
+			b.WriteString("%23")
+		case '%':
+			b.WriteString("%25")
+		default:
+			b.WriteByte(path[i])
+		}
+	}
+	return b.String()
 }
 
 // Close closes the underlying database.

@@ -47,3 +47,44 @@ func TestOpenSQLiteDSNPathEncoding(t *testing.T) {
 		t.Fatal("path was truncated at '?': stray file 'weird' created")
 	}
 }
+
+// TestOpenSQLiteDSNRelativePath guards the regression where a relative
+// database path is mis-parsed as a host by url.URL ("file://rel?...").
+// The default DB path ("notimux.db") is relative, so this must work.
+func TestOpenSQLiteDSNRelativePath(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	t.Chdir(dir)
+
+	const name = "rel?weird#x%y.db"
+	st, err := OpenSQLite(ctx, name)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	if _, err := os.Stat(name); err != nil {
+		t.Fatalf("db file not created at relative path: %v", err)
+	}
+
+	var busy int
+	if err := st.db.QueryRow("PRAGMA busy_timeout").Scan(&busy); err != nil {
+		t.Fatalf("busy_timeout: %v", err)
+	}
+	if busy != 5000 {
+		t.Fatalf("busy_timeout = %d, want 5000", busy)
+	}
+
+	var fk int
+	if err := st.db.QueryRow("PRAGMA foreign_keys").Scan(&fk); err != nil {
+		t.Fatalf("foreign_keys: %v", err)
+	}
+	if fk != 1 {
+		t.Fatalf("foreign_keys = %d, want 1", fk)
+	}
+
+	// A host-parsed path ("file://rel?...") would not create "rel".
+	if _, err := os.Stat("rel"); err == nil {
+		t.Fatal("path was parsed as host: stray file 'rel' created")
+	}
+}

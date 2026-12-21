@@ -14,6 +14,7 @@ import (
 	"embed"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -68,7 +69,14 @@ func OpenSQLite(ctx context.Context, path string, opts ...Option) (*Store, error
 	// (the driver's own docs note mode-changing params "might
 	// otherwise unexpectedly fail with SQLITE_BUSY"). It is set once,
 	// below, on an idle database.
-	dsn := "file:" + path + "?_busy_timeout=5000&_foreign_keys=1&_synchronous=NORMAL"
+	// Encode the filesystem path as a file: URI before appending the pragma
+	// query. A raw path can contain '?', '#' or '%' that SQLite's URI
+	// parser would otherwise read as the query/fragment or a percent
+	// escape (issue #51); url.URL percent-encodes those so the whole path
+	// survives as a single filename. The pragma query and journal_mode
+	// handling below are unchanged: DSN pragmas ride every connection,
+	// journal_mode is a database property set once on an idle database.
+	dsn := (&url.URL{Scheme: "file", Path: path}).String() + "?_busy_timeout=5000&_foreign_keys=1&_synchronous=NORMAL"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("store: open %s: %w", path, err)
